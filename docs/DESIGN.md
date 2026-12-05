@@ -1,0 +1,428 @@
+# union: design
+
+Status: **draft for owner review. Design only, nothing is built.** Inputs: [PROBLEM.md](PROBLEM.md) and [OPTIONS.md](OPTIONS.md), which are the contract, and a read-only study of the two existing apps. Where a choice has a real tradeoff it is written as **Decision Dn** with options and a recommendation. Owner answers are recorded in section 12; a Decision marked decided is settled, the rest stay open. Spikes are listed, not run (section 16).
+
+Premise (settled in the docs): one hardened, zero-touch Linux VM on Azure hosts many small single-user apps. The host pulls OCI images delivered as blobs in Azure storage and runs them rootless, one unix user per app. Entra does all auth. A host-side deploy service validates an Entra token carrying a `deploy` app role that union defines and each app grants to itself. Postgres is shared. Backup is deferred. Leaving Azure is deferred. The v1 goal is to stop paying for Azure SQL and App Service.
+
+This repo is public. Everything below uses placeholders (`example.com`, `<ns>`, `<owner>`). No tenant data, ids, host names or spend figures appear here or may be added.
+
+## 1. Summary
+
+- One VM, three layers of software: an **edge** (reverse proxy and TLS), a **deploy service** (token check, privilege-separated), and **app namespaces** (a unix user, a rootless container, a Postgres role and database each).
+- An app's namespace is the Entra object id of its own deploy identity. A readable hostname label is bound to that id on first use. Union keeps no list of apps. The only per-app state is private host state created at first deploy, and the grants live in Entra and Azure RBAC, written from each app's own identity layer.
+- Each app keeps its CI shape (build, tag, approval) but the deploy tail changes: build an OCI image, upload it to the app's own blob prefix, call the deploy service, which loads it, migrates, starts it rootless, checks health and rolls back on failure.
+- Both apps need real work: a **Postgres port** (EF provider, raw SQL, collation, baseline migration, data move), **in-app Entra sign-in** (App Service built-in auth goes away), a **Containerfile**, and a **health endpoint**. Tasks has no production data yet, so it is the pilot. Budget has data and moves second.
+- The biggest constraint risks are in section 11. The ones that need an owner decision first: per-host certificates leak tenant names through certificate transparency (D4), one shared sign-in identity on the host (D6), and the deploy service as the one internet-facing root-adjacent component (D8).
+
+## 2. Study: what the two apps are today
+
+Facts, read from the repos and their GitHub settings. "Both" means budget and tasks.
+
+| Aspect | budget | tasks |
+|---|---|---|
+| Server | ASP.NET Core (net11), EF Core SQL Server, controllers | ASP.NET Core (net11), EF Core SQL Server, minimal endpoints |
+| UI | React 19, Vite, Ant Design, ECharts, Leaflet | Svelte 5 PWA, Vite, offline layer (IndexedDB, C# core compiled to WebAssembly, service worker) |
+| UI serving | Built UI copied to a `static/` folder next to the API; the API serves it (fallback to `index.html`) | Same, plus content types for `.wasm`, `.mjs`, `.webmanifest` and cache headers (hashed `/assets` immutable, the rest revalidated) |
+| Artifact | `dotnet publish` output plus `static/`, zipped by the deploy action | Same |
+| Runtime today | App Service, Windows, free tier | App Service, Linux, B1 |
+| Database | Azure SQL Basic, own server, Entra-only auth | Azure SQL Basic, own server, Entra-only auth |
+| DB access | Runtime: system-assigned managed identity as a SQL user with data read/write. Migrations: a CI identity as a SQL user with DDL, data read/write | Same |
+| Config | One connection string app setting, no secrets; Entra tenant and sign-in ids in app settings | Same shape; one flat `TASKS_DB_CONNECTION` setting |
+| Sign-in | App Service built-in Entra auth in front of everything; "assignment required", owner assigned; credential is a user-assigned managed identity as federated credential, no client secret. Public exceptions: icons and manifest (`excluded_paths`) so iOS can fetch them | Same. The API has no auth or user model of its own |
+| Expired session | Redirect to the login page (not 401). Known deficiency in both | Same; the sync transport maps a redirect to a 401 and keeps pending changes |
+| Health | None. The deploy smoke check treats a sign-in redirect as "up", so it proves little | `GET /health` exists, behind the sign-in layer |
+| Migrations | EF migrations; a CI job applies them after an approval-gated environment; idempotent SQL printed in the run summary first | Same |
+| SQL Server specifics | One migration with T-SQL (`DATEDIFF`, recursive CTE, `THROW`, `OPTION (MAXRECURSION)`); `decimal(18,2)` money; `DateOnly` | `UPDATE ... OUTPUT inserted`, `ISJSON` check constraint, `datetime2(3)`, a `BIN2` collation on one column, `Contains` relying on a case-insensitive collation, a row-lock counter for ordering |
+| Case sensitivity | Default case-insensitive collation | Same; text search is `Contains` on title and notes |
+| Third-party origins | Browser calls two public map services; the CSP names them | None |
+| CI | `api`, `ui`, `terraform` jobs (required: `api`, `ui`). Real SQL Server container in tests. Build with warnings as errors, format, audit, OpenAPI drift test | `shell`, `terraform`, `dotnet`, `ui` jobs (all required), plus Playwright e2e and a data guard script |
+| Release | Publish a GitHub Release (tag `v*`, tags locked by a ruleset). `guard` (tag on master), `checks`, `build`, `changes`, then `infra` (approval), `migrate` (approval), `deploy`. Rollback: re-run the workflow from an older tag | Same |
+| GitHub environments | `production` (no reviewer), `production-infra` and `production-migrations` (owner is required reviewer). All allow only `v*` tags (migrations also `master`) | Same |
+| OIDC | Immutable subject is on. Federated credentials per environment, one Entra app per privilege boundary (plan, infra, deploy, migrate) | Same |
+| GitHub config | Two masked secrets (`TF_VARS`, `TF_BACKEND`) plus plain variables for client ids | Same |
+| Terraform | `infra/identity/` (owner, laptop): CI identities, grants, sign-in app, assignment. `infra/` (CI, approval): plan, web app, SQL server and database. State in an Entra-only blob container, one per layer | Same, plus the state storage account itself and an export app registration |
+| Backup | Azure SQL 7-day point-in-time restore only | None yet. A backup destination is required before the production import |
+| Dependabot | Weekly: actions, NuGet, npm, Terraform | Same |
+| Local dev | Podman, throwaway SQL Server container, zsh scripts, a guard that refuses non-local databases except on App Service | Same |
+| Production data | Real, in use | **Empty.** The one-time import from the retiring source is a deliberate owner step that has not been run |
+| App Service features relied on | Built-in auth, managed identity to SQL, `https_only`, TLS floor, deployment via Entra, `WEBSITE_SITE_NAME` as a "this is production" signal (the database guard), always-on off, platform restart and logs | Same |
+
+Other facts that shape the design:
+
+- The `production` (deploy) environment has **no required reviewer** today. The release gate is that only repo admins can create `v*` tags (ruleset), plus the `guard` job and the tag-only deployment rule. Approval gates exist only on infra and migrations.
+- Both repos are public, so required reviewers on environments are free. That matches OPTIONS.md.
+- Both apps are currently single-container-shaped: one ASP.NET process that serves API and UI. Neither needs a second service.
+- Both docs note "no secrets anywhere". That holds for the host too: there is no secret mechanism in v1 (section 3.3).
+
+## 3. Platform architecture
+
+```
+ Internet :443 only
+      │
+      ▼
+ ┌─────────────────────────── one Linux VM (Azure, static IP, NSG: 443 only) ──────────────────────┐
+ │  edge: TLS + reverse proxy (stock, pinned)                                                       │
+ │    <label>.example.com  ──unix socket──►  app container (rootless, unix user per namespace)      │
+ │    deploy.example.com   ──loopback────►  deploy-api (unprivileged parser)                        │
+ │                                              │ local socket                                       │
+ │                                              ▼                                                   │
+ │                                         deploy-helper (privileged, fixed verbs only)             │
+ │                                              │ creates user, role, units; loads image; migrates   │
+ │  postgres (host package, unix socket, peer auth)      healthd (host checks, aggregate status)     │
+ │  host managed identity: read on images container; nothing else                                    │
+ └──────────────────────────────────────────────────────────────────────────────────────────────────┘
+      ▲ blob read (host identity)                   ▲ blob write, prefix-scoped (app's deploy identity)
+ Azure storage: images container, one prefix per namespace
+```
+
+### 3.1 Host OS and layout
+
+**Decision D1: host OS. Decided: Debian stable plus an idempotent converge script and unattended security updates**, minimal install. Reasons: rootless Podman, a distro Postgres and unattended-upgrades are first-class; Azure's guest agent, run-command and endorsed images exist for x86 and arm64; it is leaner than Ubuntu (no snap or extra cloud tooling); and a 24-hour downtime tolerance makes "rebuild at the next stable release" an acceptable end of life. Rejected: a rolling distro (no security-only channel, no endorsed Azure image, we would publish and maintain the image, the opposite of zero-touch) and an immutable OS (smallest surface, but Podman and a host Postgres fit poorly). Image availability for the chosen size is spike S10.
+
+Illustrative layout (names are placeholders and not part of any contract):
+
+| Path | Owner | Holds |
+|---|---|---|
+| `/opt/host/` | root, read-only to services | pinned binaries (edge, deploy service), checked against hashes in the converge bundle |
+| `/etc/host/` | root | edge config generated by converge, deploy service config, reserved labels |
+| `/var/lib/host/state/` | root | the label table (label to object id, first use), deployment records, per-namespace last-good record |
+| `/srv/apps/<ns>/` | namespace user | the app's data directory (the only host mount) |
+| `/run/apps/<ns>/` | namespace user, group `edge` | the app's HTTP unix socket |
+| `/var/lib/postgresql` | postgres | cluster, on the data disk |
+
+The **data disk** is separate from the OS disk: it holds Postgres, `/srv/apps`, `/var/lib/host/state` and the pre-migration dumps. The OS disk is disposable (rebuild from Terraform). This is the whole recovery plan's backbone (section 10).
+
+### 3.2 Terraform layers and who applies them
+
+Same rule as today: the identity that can change infrastructure never changes who is allowed to.
+
+| Layer | Manages | Applied by | State |
+|---|---|---|---|
+| `infra/identity/` | The union API app registration (`deploy` app role, single tenant, assignment required), the host's role grants (read on the images container), the sign-in managed identity's federated trust anchors that the platform exposes, owner assignments | The owner, from a laptop | Container `tfstate-identity` |
+| `infra/platform/` | State storage account (Entra-only, versioned, locked, one container per layer), the VM, NIC, NSG, static IP, OS and data disks, delete locks, user-assigned managed identity for sign-in, images storage account and container with lifecycle rule, DNS zone (if D4 picks DNS-01), alert rules, disk snapshot policy | The owner, from a laptop | Container `tfstate-platform` |
+| CI (no layer) | Union's own CI validates (fmt, validate, converge container test, data guard) and builds the converge bundle as a release artifact. It applies no Terraform | n/a | n/a |
+
+Union has **no app layer**: there are no per-app resources on the union side. Apps never touch these states. Apply order on a rebuild: platform, then identity (it looks up the VM's identity), then converge.
+
+**Decision D2: who runs converge on the host.** Converge changes root-owned state, so whoever can trigger it is root on the host. Options:
+- (a) A release workflow in union runs converge through Azure's run-command, as a dedicated CI identity (custom role on the one VM, run-command only), in a GitHub environment with the owner as required reviewer and the `v*`-tag-on-master guard. Matches "GitHub CI drives it" and the existing single-VM pattern. That identity is root on the host, gated by a human approval.
+- (b) The owner runs converge from a laptop (`az vm run-command` with the owner's own login). No CI identity holds root.
+- (c) The host pulls its own converge bundle from a blob on a timer. Removes the root-capable CI identity but needs a signature or hash scheme for the bundle (a custom trust scheme, which the rules forbid unless it is Entra-gated blob write rights held only by the owner).
+
+**Decided: (a)** (the owner's principle: union provides infrastructure and an interface, and does not care what runs on it), with the environment reviewer, because it is the constraint's own shape and the run-command bundle limit (256 KB) is met by shipping only scripts and a hash-pinned download of the binaries. (b) is the safe fallback. Either way, the app deploy path never uses run-command (that is what the deploy service replaces).
+
+### 3.3 Namespace, label and the app contract
+
+- **Namespace** = the caller's Entra object id (the deploy identity's service principal `oid`). Immutable, unique, unforgeable (it comes from the validated token).
+- **Label** = the hostname label (`<label>.example.com`) and the unix user name. The app asks for it in its image descriptor; the first deploy claims it (trust on first use) and binds it to the namespace in private host state. A later request with the same label from another namespace is refused. Reserved labels (`deploy`, `www`, `health`, anything the converge lists) cannot be claimed. Releasing a label is a manual host step. Label grammar: `^[a-z][a-z0-9-]{1,23}$`.
+- **Descriptor**: small, declarative, carried as OCI image labels so the image is the only input. Strictly validated, never interpreted as code. Proposed v1 keys (generic names, final names to settle in the build):
+
+| Key | Meaning | Validation |
+|---|---|---|
+| label | Requested hostname label | grammar above, not reserved |
+| port-kind | `unix` (the contract: the app serves HTTP on the socket path in `$APP_SOCKET`) | fixed |
+| health-path | Path answering 200 when healthy, no sign-in | `^/[A-Za-z0-9._~/-]{0,64}$` |
+| memory | Requested memory limit | integer MiB, clamped to a platform maximum |
+| database | `postgres` or `none` | enum |
+| migrate | Path of an executable in the image that applies migrations and exits | absolute path, no shell |
+| public-paths | Paths served without sign-in (icons, manifest) | list of simple paths; **see risk R5** |
+
+Anything the app wants that is not in the contract is not available in v1.
+
+- **Config at deploy time.** Non-secret values (tenant id, client ids, owner object id, public URL) come from the app's CI job (masked GitHub environment secrets) in the deploy request as an `env` map with an allow-listed key pattern (`APP_*`, `ASPNETCORE_*`, `DOTNET_*`). The host stores the last-good set per namespace for rollback and restart. No secret is part of the contract.
+
+## 4. The edge: DNS, TLS and routing
+
+- **DNS.** One wildcard record to the VM's static IP, plus the apex if needed. A new app needs no DNS change.
+- **Routing.** Host header to a unix socket in the namespace's run directory. Caddy (or an equivalent stock proxy) config is **generated by the deploy helper from the label table**, never from caller text: one site block per bound label, validated with the proxy's own `validate` before swap. Unknown host: connection closed. Request body and header limits, HSTS and security headers that must hold for every app (`X-Content-Type-Options`, `frame-ancestors none`) are set at the edge as defaults; apps still set their own CSP.
+- **Local reachability.** Apps listen on a unix socket, not on loopback TCP, so no other namespace can reach an app and bypass its in-app sign-in. Spike S3 covers socket permissions; the fallback is loopback TCP with an nftables rule that lets only the edge user connect.
+
+**Decision D4: certificates.** Per-host certificates (TLS-ALPN-01 on 443, nothing on port 80) are the simplest, but each app's hostname then appears in public certificate transparency logs. That **leaks every tenant's label to anyone with only public access**, which PROBLEM.md says must not happen. Options:
+- (a) Per-host certificates, accept the leak. Rejected by the constraint.
+- (b) One wildcard certificate via DNS-01 against an Azure DNS zone. The VM's identity gets a role limited to TXT records on that one zone. Needs a DNS-01 client: either a stock-proxy build with a DNS module (a custom, pinned build) or a small standalone ACME client run by a timer that writes the certificate files the proxy reads. Union keeps the wildcard name only.
+- (c) A tunnel or CDN edge terminating TLS (a different vendor and ingress model; it moves the lock-in).
+
+**Decided: (b) with a standalone ACME client** (one pinned static binary, same pin-by-hash discipline as the proxy), so the proxy stays stock. The owner supplies the domain (the Azure-provided `cloudapp` name gives one host per public IP and no subdomains, so it cannot give per-app origins; path routing on one host would put all apps in one browser origin, which is rejected). The domain name itself is a host name and stays out of tracked files. Azure DNS adds a platform dependency but only for the TXT challenge and A record; the zone can move.
+
+## 5. Runtime
+
+### 5.1 Rootless, per namespace
+
+For each namespace the helper creates a unix user (name = label, no login shell, lingering enabled) and runs the container as that user with Podman (Quadlet-style user units, generated by the helper from a **fixed template**; only validated descriptor values are substituted). Hardening, all non-negotiable defaults:
+
+- read-only root filesystem; one writable bind mount (`/srv/apps/<ns>`) and the socket directory;
+- `--cap-drop=all`, `no-new-privileges`, default seccomp, no `--privileged`, no device or host-namespace sharing;
+- memory and PID limits (platform maximum, descriptor may lower), CPU weight;
+- `--userns=keep-id` so the in-container user equals the unix user (needed for peer authentication to Postgres, section 6);
+- image storage per user, so a hostile image can only fill its own user's storage (disk quota or a per-user storage cap, spike S6).
+
+### 5.2 Network
+
+- Outbound is allowed (apps must reach the identity provider). Enforced with host nftables rules keyed on the namespace uid: **deny** the instance metadata address, link-local, RFC 1918 and the host loopback, except the one loopback service in 5.3. Spike S2 verifies the rules actually bind the rootless network helper's traffic.
+- No inbound except through the edge socket.
+
+### 5.3 Metadata service and the sign-in credential
+
+In-app sign-in without a client secret needs a federated credential, whose assertion is a token from a managed identity. On App Service that is invisible. On a shared VM, any container that can reach the metadata address can ask for that identity's tokens, for any resource. Two things follow.
+
+**Decision D6: how an app gets its sign-in assertion.** Options:
+- (a) Allow the metadata address to every app. Simple, but any compromised app can mint tokens as the host identity (read on every app's image blobs, and the sign-in identity trusted by every app's sign-in registration).
+- (b) Block the metadata address for apps; the host runs a tiny local broker per namespace (a unix socket mounted into the container) that returns **only** assertions for the token-exchange audience, never other audiences. Entra-native (it only relays what the managed identity endpoint issues), and it removes the host identity's storage and DNS rights from reach. It does not stop app A from using the same assertion with app B's client id, but redeeming a code still needs the owner's browser round trip, so the practical impact is low (R4).
+- (c) No credential: a public-client authorization-code-with-PKCE registration and no assertion at all. Removes the shared identity completely. Unverified whether Entra accepts a server-side session app in that registration type and what token lifetimes result; needs a spike (S5).
+
+**Direction (owner): prefer (c), no credential at all (S5 shows it works in principle)**, because it removes both the shared identity and any password. It is unverified, so spike S5 runs first; **(b) is the fallback** if (c) does not work for a server-side session app. In any case the host identity holds only: read on the images container, the DNS TXT role if D4(b), and nothing else.
+
+### 5.3a Hardening summary
+
+Apps share one host, so the host is the boundary. In one place: no inbound SSH; only 443 open; no password login anywhere; read-only root filesystems for containers and services; no capabilities, no-new-privileges, seccomp, per-user cgroup limits; the metadata address and other local ranges denied to apps; Postgres reachable only over a unix socket with peer authentication; one unix user, one Postgres role and one socket directory per namespace; the deploy path checks a token, then a hash, and never runs caller text; every pinned binary verified by hash; kernel and package security updates unattended with a controlled reboot; a minimal installed package set; `systemd-analyze security` scores tracked in the container test. Residual risk is a kernel or container-runtime escape, which rootless containers narrow but do not remove.
+
+### 5.4 Resource governance
+
+Platform-wide caps (memory per app, total apps, disk per app) live in converge config. A new app that exceeds a cap is refused at deploy with a clear reason. See sizing in section 8.
+
+### 5.5 Restart and boot
+
+Units restart on failure; the user instances linger across boot; the helper writes an ordered startup (Postgres before apps). After a reboot, apps return without the deploy service being involved. Health checks (section 9) confirm.
+
+## 6. Postgres
+
+- A host package (distro-pinned major, security updates by the unattended mechanism), listening **only on a unix socket**, TLS not needed. TCP off.
+- **One role and one database per namespace**, role name = unix user name. `pg_hba`: a single generic rule, `local all all peer`, so no per-app `pg_hba` line exists. The role is created by the helper at first deploy (`CREATE ROLE ... LOGIN`, `CREATE DATABASE ... OWNER`, `REVOKE CONNECT ... FROM PUBLIC`), derived from the namespace, recorded nowhere in union.
+- The unix socket directory is bind-mounted into the container. With `--userns=keep-id` the connecting uid is the namespace user, so peer authentication works with the OS user name as the credential. **No password exists.** Spike S1 proves this from a rootless container (the credential check Postgres sees is the kernel's peer uid).
+- This is not an invented scheme: the kernel's peer credential is the credential, issued by the host OS the way every other local identity is. Entra-based database login for the host-local Postgres is not available. This is the one place auth is not Entra (R3). OPTIONS.md left this open; peer authentication is the least-new-mechanism answer. The Entra-native alternative is a managed Azure Postgres, which brings back a per-app cost floor and is outside v1.
+- **Roles are not split** into a runtime role and a migration role (today runtime cannot alter the schema). Both run as the namespace user, so the database owner is the runtime user. Accepted loss of one layer of defence for single-user apps; noted in R6.
+- **Local development** is unchanged in shape: a throwaway Postgres container in Podman, same scripts renamed, the database guard from section 13.1 updated.
+
+## 7. The deploy service
+
+### 7.1 Contract
+
+One host name (`deploy.example.com`), one prefix `/v1`. Everything denied by default.
+
+| Verb | Request | Effect |
+|---|---|---|
+| `POST /v1/deployments` | `{ blob, sha256, env?, restore? }` (JSON, small body cap) | Validates, queues a deployment for the caller's namespace. Returns an id (202) |
+| `GET /v1/deployments/{id}` | | State: `queued, loading, migrating, starting, healthy, failed, rolled-back`, a short generic reason. Only the namespace that owns it can read it |
+| `POST /v1/deployments/{id}/rollback` or `{ rollback: true }` | | Starts the previous good image (still on the host), restores the last-good env. Does not undo migrations |
+| `GET /healthz` | | Public: `200` or `503`, empty body, no tenant data |
+
+The caller never supplies a namespace, a command, a path outside its own blob prefix, a user name or a port. `blob` must start with `<oid>/` where `oid` is the token's object id, and `sha256` is a 64-hex string.
+
+### 7.2 Token checks
+
+A vetted JWT library validates, with Entra's keys fetched from the tenant's key endpoint and cached with a bounded refresh:
+signature and algorithm allow-list (RS256 only); exact tenant issuer; audience equals the union API's own id (both URI and GUID forms accepted); not expired or before-valid with a small skew; `roles` contains `deploy`; the token is app-only (`idtyp=app`, no `scp`); `oid` is a well-formed GUID. The API registration is single-tenant and **assignment required**, so Entra refuses to even issue a token to an identity that has not been granted the role. Auth failures reveal nothing about why.
+
+### 7.3 Privilege separation
+
+- `deploy-api` runs as an unprivileged user in a hardened systemd unit (no capabilities, read-only filesystem, private tmp, seccomp, memory cap). It parses the request, validates the token, applies rate limits, writes a job record, and talks to the helper over a root-owned unix socket whose peer credentials restrict who can connect.
+- `deploy-helper` is the only privileged part. It accepts only `(namespace, label, blob, sha256, env, verb)` that already passed the strict patterns, and **never** runs caller text through a shell. It does the work in steps, each as the namespace user where possible: download the blob with the host identity (no shell, direct HTTP), check sha256 **before** loading, `podman load` as the namespace user (so a hostile archive can only harm its own namespace), read the descriptor, create user and Postgres role and database if absent, back up the database before migrating (section 7.5), run the migrate path, start the new container, probe health, switch the edge, stop the old container. On failure it restores the previous container.
+- One deployment at a time per namespace, a global concurrency cap, per-IP limits at the host firewall for new connections (before any parsing) and per-caller limits after the token check. IP allow-lists are not practical (runner addresses change).
+
+### 7.4 Audit
+
+Every request is logged as structured journal entries: time, namespace, outcome, sha256, step. No tokens or env values. A burst of failures raises an alert that also feeds host health (section 9).
+
+### 7.5 Pre-migration safety dump
+
+Before running a migration the helper writes a `pg_dump` of that namespace's database to the data disk (keep the newest few per namespace). This is the rollback point for a bad migration while backups are deferred. It is not a backup: same disk, same host.
+
+**Decision D8: implementation language and attack surface of the deploy service.** The service is internet-facing and root-adjacent. Options: (a) Go: one static binary, small dependency set, mature JWT and key-set libraries; (b) .NET: the owner's usual stack, larger runtime; (c) Python: matches other tooling, bigger surface. **Decided: (a) Go** (cross-compiles to arm64 with no change), under 1,500 lines in two small binaries (parser and helper), hash-pinned in converge, tested with a fuzz and a token-forgery suite in CI. The stricter alternative from OPTIONS.md (the host polls a queue, no inbound deploy surface) stays as the fallback if the exposure is judged too large. It costs a queue, a trigger path and a result path.
+
+## 8. Sizing
+
+Budget test from OPTIONS.md: three small database plus app-plan pairs buy one general-purpose 2 vCPU burstable VM with 4 GB RAM and room to spare. Measurements are placeholders to confirm in spike S7.
+
+| Consumer | Memory (est.) | Notes |
+|---|---|---|
+| OS, journal, agent | 400 to 500 MiB | Includes the Azure guest agent |
+| Postgres | 300 to 500 MiB | `shared_buffers` small; data is tiny |
+| Edge proxy | 50 to 100 MiB | |
+| Deploy service (parser, helper) | under 100 MiB | Idle most of the day |
+| Each ASP.NET app | 120 to 200 MiB idle, cap 256 MiB | Workstation GC, no server GC, `DOTNET_gcConcurrent` off, tiered compilation default |
+| Headroom for a deploy | 300 MiB | Image load and decompress |
+
+With the two apps, about 2.0 to 2.4 GiB is used, leaving room for roughly eight more apps of this shape before the next size. Burstable CPU credits are not a concern for single-user traffic; builds never run on the host. Add a small swap or zram as a safety net. **Plan: a 4 GB class VM in the chosen region, data disk sized in tens of GB, re-measure at app four.** **Architecture: arm64 is preferred** (owner), because Azure's Arm sizes are generally cheaper per vCPU and GB; re-verify price and burstable availability in the region before choosing (spike S10). Everything on the host (Debian, Postgres, Podman, Go binaries, .NET) runs natively on arm64. An 8 GB VM is the next step, slightly above the budget in OPTIONS.md.
+
+## 9. Observability, alerts, patching
+
+### 9.1 Health
+
+- **External probe:** an availability test from outside the VM against `https://deploy.example.com/healthz` (no tenant names; a generic host health). It alerts on failure or on a certificate nearing expiry.
+- **Host aggregate (`healthd`, a timer):** disk (data and OS) free space, memory pressure, failed units, Postgres up, certificate days left, `reboot-required`, last converge verification, and a count of apps unhealthy. It sets `/healthz` to `200` only if the host as a whole is healthy (apps unhealthy only degrades, never reveals names publicly).
+- **Per-app health:** the helper's post-deploy check and a periodic `healthd` probe call each app's descriptor health path over its socket (never through Entra). Per-app detail goes to the journal, not to the public endpoint.
+
+### 9.2 Logs and alerts
+
+**Decision D9: log and alert pipeline.** Options: (a) Azure Monitor agent shipping journal and metrics to a workspace; alert rules and an action group (email) in the platform layer; (b) a lighter path: host-only journald plus the external probe, with the host sending a heartbeat to a dead-man's switch; (c) both. **Decided: alerts are disabled for now.** No alert rules or action group in v1. `healthd`, the external probe target and the journal still exist so alerts can be added later without changing the host; any monitoring agent is deferred with them.
+
+### 9.3 Patching and reboot
+
+Security updates apply nightly through the distro's unattended mechanism and on every converge. **Decision D5: reboot policy.** Options: (a) never reboot automatically; `verify` and an alert say "reboot due" (owner reboots); (b) reboot automatically in a fixed night window only when the distro says a reboot is required. **Decided: (b)**, since downtime under 24 hours is acceptable and zero-touch is a hard condition. Order is Postgres, then apps (user units linger); the external probe and `healthd` confirm recovery, and a failed boot alerts. Pinned binaries (edge, ACME client, deploy service, Postgres major) change only through a converge release; a scheduled pin-check job in union opens a PR when upstream moves.
+
+### 9.4 Container image updates for apps
+
+Dependabot in each app repo already opens weekly PRs; a base-image bump flows through the normal release. Nothing on the host updates an app by itself.
+
+## 10. Snapshots and recovery
+
+Backups are deferred; this is the floor until then.
+
+- **Disk snapshots:** a scheduled incremental snapshot policy on the **data disk**, managed by Azure outside the VM (no snapshot credential on the host), with a small retention. They are crash-consistent, which Postgres recovers from if data and WAL share the disk. They are **restore points, not backups**: same region, same subscription, deletable by a subscription admin. Whether v1 includes them is D3.
+- **Pre-migration dumps** (section 7.5).
+- **Recovery plan (single VM lost):** apply platform; attach the data disk (or restore it from the newest snapshot); apply identity; run converge; the helper reads `/var/lib/host/state` on the data disk, regenerates users, edge config and units for every bound label; apps start from the last-good record. No union-side list is consulted because none exists. Target: well under the 24-hour tolerance.
+- **Recovery plan (data disk lost):** restore from the newest snapshot, accept losing changes since, or, if none, from the apps' own exports. This is why backup is a TODO that must land before production data of consequence lives only here. Both apps hold a single-owner dataset, so each app's own export path should be revisited when backup is designed.
+- **Break-glass:** the serial console and Azure run-command as the owner. No inbound SSH.
+
+## 11. Constraint check: where this strains PROBLEM.md
+
+| # | Risk | Constraint | Severity | Mitigation / owner decision |
+|---|---|---|---|---|
+| R1 | Per-host certificates publish every app's label in certificate transparency logs | Tenant names must not leak to public access | High | D4: wildcard certificate (needs a domain) |
+| R2 | Deploy service is internet-facing and root-adjacent; a bug is host compromise | Security parity | High | Strict token checks, privilege separation, tiny implementation, fuzzing, rate limits, D8 fallback (queue) |
+| R3 | Postgres peer authentication is a host-OS credential, not Entra | "Never invent an auth scheme", Entra everywhere | Medium | It is the kernel's peer identity, no new scheme, no password. Alternative is a managed Entra-auth Postgres, out of v1 cost. Accepted by the owner (D7) |
+| R4 | All sign-in registrations trust one shared managed identity (one user-assigned identity on the VM) | Isolation between apps | Medium | D6(b): per-namespace broker, assertion-only, plus a registration per app with assignment required. D6(c) removes it |
+| R5 | `public-paths` lets an app open paths without sign-in; a mistake exposes data | Only the owner can reach apps | Medium | Descriptor accepts only static icon and manifest patterns by default; broader values need an owner-reviewed deploy |
+| R6 | Runtime role equals database owner (today runtime cannot alter schema) | Security parity | Low | Single-user, same-container compromise already reads the data. Accept and note |
+| R7 | Any holder of `deploy` can deploy only into their own namespace, but the role grant is the whole trust; Entra's `appRoleAssignedTo` is the only registry | Self-onboarding | Low | By design: the registry is Entra, owner-applied. Document how to list it |
+| R8 | A hostile or buggy image can exhaust host disk, memory or CPU | Zero-touch, parity | Medium | Per-user storage caps, memory and PID limits, descriptor clamped, alert on disk |
+| R9 | The converge identity (D2(a)) is root on the host | Security parity | Medium | Required-reviewer environment, tag-on-master guard, custom role on one VM only, or fall back to D2(b) |
+| R10 | No required reviewer on today's `production` environment: the tag ruleset is the gate | Human approval of schema and infra changes | Medium | Add a required reviewer on each app's `production` environment (free, repos are public) so approval gates the migration and the deploy together |
+| R11 | Backup deferred; data lives on one disk | Not a constraint, but a standing risk | Medium | Section 10; backup before real data of consequence is only here |
+| R12 | A wildcard DNS record makes every label resolve; scanning reveals which respond | Tenant privacy | Low | Unknown hosts get a closed connection; apps authenticate in-app |
+| R13 | Installed phone PWA is bound to its origin. A new host name means a reinstall and an empty local replica | Tasks cutover | Medium | Sync to completion first (tasks keeps pending changes only locally); cut over after a confirmed full sync |
+
+Nothing here breaks self-onboarding, but R1 and R7 are where it could if handled carelessly: a per-app certificate or an allow-list file in union would be a registry.
+
+## 12. Decisions for the owner
+
+| # | Decision | Status |
+|---|---|---|
+| D1 | Host OS | **Decided:** Debian stable plus converge |
+| D2 | Who triggers converge | **Decided:** CI run-command in an approval-gated environment |
+| D3 | Snapshots in v1 | **Decided:** yes, labeled restore points; full backup stays deferred |
+| D4 | TLS | **Decided:** wildcard certificate via DNS-01, owner supplies the domain |
+| D5 | Reboot policy | **Decided:** automatic, night window, only when required |
+| D6 | Sign-in assertion on a shared VM | **Open, spike first:** prefer PKCE public client (no credential); fallback block metadata plus per-namespace broker |
+| D7 | Database auth | **Decided:** peer authentication over a unix socket, no password |
+| D8 | Deploy service | **Decided:** Go, two small binaries; arm64 supported; queue fallback kept |
+| D9 | Alerts | **Decided:** disabled for now; health plumbing stays |
+| D10 | Approval gate in each app | **Decided:** one required-reviewer `production` environment |
+| D11 | Rollback | **Decided:** both fast host rollback and rebuild from a tag |
+| D12 | App sign-in implementation | **Decided:** in-app OIDC; credential per D6 |
+| D14 | Architecture | **Owner direction:** arm64, subject to S10 |
+
+## 13. Per-app design
+
+### 13.1 Common to both apps
+
+- **Image.** A multi-stage `Containerfile`: a Node stage builds the UI, a .NET SDK stage publishes the API, the final stage is the ASP.NET runtime image (smallest variant that runs the app), non-root, with the built UI in `static/`. Labels carry the descriptor. A `migrate` executable (an EF migration bundle) is included. Image is built in CI with Podman, so local and CI match. **Images are multi-arch (arm64 and amd64)**: the host runs arm64, local development on x86 runs amd64 from the same Containerfile. CI builds arm64 on a native Arm runner where available (free for public repos), otherwise emulated. A native-arch test run stays in CI for each.
+- **Archive and transport.** `podman save` (compressed) to a file, sha256 computed, then uploaded as `<oid>/<tag>-<sha256>.tar.gz`. The host re-checks the sha256 before loading. A lifecycle rule on the container deletes old blobs by age; the host keeps the last few images locally for rollback.
+- **Serving.** The ASP.NET process keeps serving API and UI exactly as today (no separate static server). Required changes: listen on the unix socket from `$APP_SOCKET`, trust forwarded headers from the edge (`X-Forwarded-Proto` and `Host`), drop app-level HTTPS redirection (the edge handles it), keep HSTS and the CSP. `AllowedHosts` set to the app's own host (a known deficiency today).
+- **Health.** `GET /health` returns 200 only if the process and the database answer, no body detail, no sign-in. Listed in `public-paths`. Replaces the "redirect counts as up" smoke check.
+- **Sign-in (replaces App Service built-in auth).** Per-app Entra registration: single tenant, **assignment required**, only the owner assigned, redirect URI on the app's own host. In-app OpenID Connect (authorization code with PKCE) with the platform's identity library, credential = a signed assertion from the host's managed identity (D6) so there is no client secret. The app additionally checks tenant, audience and owner object id from config. Behaviour required to match today: an authentication fallback policy on everything, public exceptions only for icons and manifest (today's `excluded_paths`), an 8-hour cookie, **401 (not a redirect) for `/api` calls**, which fixes the known "expired session redirects fetch" deficiency in both. Data-protection keys persist in the app's data directory so restarts do not log the owner out.
+- **Database port.** Swap the EF provider to Postgres. Pin `numeric(18,2)` and other types explicitly. Replace raw SQL. Decide case-insensitive text search (`citext` or `ILIKE`; nondeterministic collations break `LIKE` on older Postgres). Rewrite the DB guard to treat a unix-socket host as local, and to refuse any TCP host outside the production host. New baseline migration from the model, old SQL Server history dropped; the data is moved by a one-off tool (section 14). CI tests run on a throwaway Postgres container, including the migration run twice (idempotent), as now.
+- **Config.** `APP_*` environment from the deploy request. No setting that names Azure SQL, App Service or `WEBSITE_SITE_NAME` remains.
+- **Release.** See section 14.
+- **Local dev.** Throwaway Postgres container replaces the throwaway SQL Server container in the same scripts. Same Podman parity: the production image is the one that runs locally.
+
+### 13.2 budget
+
+| Concern | Design |
+|---|---|
+| Image | One image: API plus `static/` UI. One descriptor |
+| Postgres port | Raw SQL appears in one migration (T-SQL expansion of budget date ranges into months). The baseline migration reflects the current model and the old history is dropped. `decimal(18,2)` made explicit. `DateOnly` maps natively. The foreign-key violation handler checks the SQL Server error number and must read Postgres SQLSTATE `23503`. Lookups use default collation: audit search and ordering for case sensitivity during the port. The generated OpenAPI contract and client are unchanged |
+| Data move | Real data. Export from Azure SQL, import into Postgres with a one-off tool (EF-based, like the importer in tasks), verify row counts and sum totals per month and category, then compare the Insights endpoints before and after (section 14) |
+| Sign-in | In-app OIDC as 13.1. The `Referrer-Policy` comment about App Service sign-in no longer applies; keep the policy its map services need. The CSP keeps its map origins |
+| Public paths | Icons and manifest only, as today |
+| Release | Infra and migration jobs disappear. One gated deploy |
+
+### 13.3 tasks
+
+| Concern | Design |
+|---|---|
+| Image | One image: API plus `static/` UI including the WebAssembly core and service worker. One descriptor. Needs `.wasm`, `.mjs` and `.webmanifest` content types (already done in the app) and the same CSP |
+| Postgres port | `UPDATE ... OUTPUT inserted.Seq` becomes `UPDATE "Meta" SET "Seq" = "Seq" + n WHERE "Id" = 1 RETURNING "Seq"`. Raw SQL must quote identifiers (Postgres folds unquoted names). `datetime2(3)` becomes `timestamp with time zone`, the UTC converter stays. The `ISJSON` check constraint becomes a `jsonb` type or a cast check. The `BIN2` collation becomes the `C` collation. `Contains` on titles and notes needs `ILIKE` or `citext`. The row-lock counter that orders `Seq` works on Postgres under the default isolation; the concurrency tests (`SeqConcurrencyTests`) are the proof. Schema version bumps if the migration touches synced columns (the app's rule) |
+| Data move | None for production: the database is empty and the production import has not been run. Cut over first, then run the import against the new host. The importer is EF-based and should work unchanged on Postgres (its own tests prove it) |
+| Sign-in | As 13.1. The installed PWA keeps working offline; expiry returns 401 so the existing `auth` problem path in the sync engine triggers on its own. Re-test the installed-app sign-in on iOS (it was verified on the old host only): spike S8 |
+| Public paths | Icons and manifest (`manifest.webmanifest` in tasks) |
+| Backup | The unresolved "backup destination" decision becomes part of the deferred backup work. The import should not run until a backup exists, as the app's rules require |
+
+### 13.4 What changes where
+
+| Where | Changes |
+|---|---|
+| **union** | Platform Terraform (identity, platform), converge bundle and container test, deploy service, edge config generator, the app contract (this doc becomes `docs/APP-CONTRACT.md` or similar), union's own CI, runbooks. No app list, no app code, no per-app config |
+| **each app repo** | Containerfile and descriptor labels; Postgres port and tests; in-app sign-in; `/health`; deploy workflow rewritten (build, archive, upload, call, poll); identity layer: deploy identity and its federated credential, the `deploy` role assignment, the path-conditioned storage role assignment, the sign-in registration and its trust of the platform identity; docs updated. **Removed:** the app Terraform layer (App Service, SQL), the plan, infra, migrate identities and environments, `prod-sql` and `tf-config` actions, `infra-plan.yml`, `verify-prod-db.yml` |
+| **owner (laptop)** | Apply each app's identity layer after the platform exists; set GitHub environment secrets (masked config); create and review the `production` environment |
+
+### 13.5 How an app grants itself the role and the prefix
+
+From the app's own owner-applied identity layer, using only its own state and the platform's published outputs:
+
+1. **Deploy identity:** an Entra application with a federated credential trusting only `environment:production` of this repo, in the immutable subject form (as today).
+2. **`deploy` role:** an app-role assignment of the union API's `deploy` role to that identity's service principal. Needs the API's object id and role id, supplied by the owner in the app's gitignored tfvars (they are tenant values, not committed).
+3. **Blob prefix:** a role assignment of the data-writer role on the images container, **with an ABAC condition** limiting blob paths to `<deploy identity object id>/`. The prefix is the namespace. The role carries only create and overwrite for that prefix, no delete, no read of other prefixes. Spike S4 proves the condition syntax and that a second prefix cannot be touched.
+4. **Sign-in registration:** single-tenant, assignment required, owner assigned, federated credential trusting the platform's managed identity.
+
+No file in union changes for any of this. The registry is Entra's role assignments and each app's own state.
+
+## 14. Release, rollback, cutover
+
+### 14.1 Release flow (replaces tag, approve, deploy)
+
+1. **Trigger:** unchanged: the owner publishes a GitHub Release with a `v*` tag (tags locked by ruleset). The `guard` job (tag on master) stays.
+2. `checks` run the app's CI (tests on Postgres).
+3. `build`: build the image from the tagged commit, archive, compute sha256. If `src/**/Migrations` changed since the previous tag, print the idempotent migration SQL into the run summary, as today.
+4. **Approval (D10):** the `production` environment has the owner as required reviewer. This one approval covers both the schema change and the deploy (today's two gates merge, as the migration now runs inside the deploy).
+5. `deploy` job (permissions `id-token: write`, no other secret): log in to Entra as the app's deploy identity via OIDC; upload the archive to its prefix; get a token for the union API; call `POST /v1/deployments`; poll until `healthy` or `failed`. The job turns red on `failed` or `rolled-back`.
+6. **On the host:** load, dump, migrate, start, health-probe, switch, stop old. Any failure restores the previous container; the database is left as the migration left it (migrations must stay additive, as the apps' docs already require).
+7. **Verify:** the poll's health result is the proof (the app answered its own health path with the database up), not a sign-in redirect.
+
+### 14.2 Rollback
+
+- **Fast (D11):** `POST /v1/deployments/{id}/rollback` from a workflow dispatch on an older tag: starts the previous image still on the host, with its last-good env. Does not touch the schema.
+- **Rebuild:** re-run the deploy workflow from an older tag, as today.
+- **Schema:** not reversed. Additive migrations let the old image run on the new schema. For a destructive change: restore from the pre-migration dump (a break-glass owner action in v1) before or instead of rolling code back.
+
+### 14.3 Cutover and decommission order
+
+Tasks first (empty database), budget second (data), one at a time.
+
+1. **Platform up.** Owner applies platform and identity layers, runs converge. Gate: external probe green, deploy service passes its own token-forgery tests, a throwaway test namespace deploys and rolls back end to end. The test namespace is removed afterwards.
+2. **Spikes** (section 16) that gate the design pass or the design changes.
+3. **Tasks pilot.** Port to Postgres and ship the image in a branch; add the new identity layer pieces **alongside** the old ones (Entra-only changes, nothing destroyed). Deploy. The installed PWA must be re-installed at the new host name after a final full sync on the old one (R13). Run the production import only after backup exists. Hold the old App Service and SQL for a verification period.
+4. **Budget.** Same preparation. Freeze writes (single user, so just stop using it), take a final export, run the one-off data tool, verify counts and money sums, compare the Insights endpoints, switch the bookmark.
+5. **Verification period** (a set number of days of normal use; owner decides), with a final Azure SQL export kept in Azure storage as the only copy outside the old database.
+6. **Decommission, owner-applied, per app:** drop the app layer (App Service plan, web app, SQL server and database; both carry `prevent_destroy`, and CI refuses deletes, so this is deliberately an owner step); remove the plan, infra, migrate and old deploy identities and their GitHub environments and the two Terraform secrets; delete the state container for the old layer. Order within an app: new path verified, final export stored, old compute stopped (not deleted) for the period, then deleted.
+7. **Docs** in each app: remove the App Service and Azure SQL language; state the new shape.
+
+## 15. Converge and its container test
+
+- **Converge** is one idempotent script (`apply`, `verify`, `print-edge-config` modes), written in bash because it runs on a bare VM, with pinned versions and hashes for every downloaded binary and a validation of the generated edge config before swap. It installs and configures: the unix users and groups for the platform, the pinned edge and ACME client, the Postgres package, the deploy parser and helper as hardened units, nftables rules (443 only inbound, per-uid egress denials, per-IP new-connection limit), unattended updates and the reboot policy, `healthd`, and the monitoring agent. It never touches app namespaces; those belong to the helper.
+- **Delivery** is a checksummed bundle that carries the scripts; large binaries are downloaded from the platform storage with the host identity and verified against hashes in the bundle. The Azure run-command size limit (256 KB) bounds the bundle.
+- **Container test** runs the real bundle under systemd as PID 1 in a rootless Podman container: second run is a no-op; tampered bundle or a binary with a wrong hash is refused; port 80 closed; only 443 open; a fake namespace deploys through the real helper and gets its own user, role and socket; peer authentication works from a rootless child container; token forgery cases (wrong audience, issuer, role, `alg`, expired, user token) are all refused; crash recovery restarts units; no secret in any output. A real VM adds the privileges the test container lacks.
+
+## 16. Spikes and open items (not run)
+
+Each is a design input to run only on the owner's say-so.
+
+| # | Question | Proposed test | Gates |
+|---|---|---|---|
+| S1 | Does peer authentication work from a rootless container over a mounted socket? | On a scratch VM or in the container test: rootless container with `--userns=keep-id`, socket directory mounted, connect with the OS user name as the role, show a different user is refused | D7, section 6 |
+| S2 | Do per-uid nftables rules bind the rootless network helper's traffic (metadata, link-local, loopback denied)? | From a rootless container curl the denied addresses and an allowed host; check the rule counters | D6, section 5.2 |
+| S3 | Kestrel unix socket permissions and edge connect rights | Start the real app image with `$APP_SOCKET`, connect as the edge user, as another namespace user (must fail) | Section 4 |
+| S4 | Does a path-conditioned blob role assignment work as specified, from the app's own Terraform, and block another prefix? | Two scratch identities, two prefixes, write and cross-write attempts; check the role condition syntax and propagation delay | Section 13.5 |
+| S5 | **Done (partial).** A public-client registration with no secret, with an `https` redirect on the public-client platform, signed the owner in with authorization code and PKCE, and a cookie session followed. Not yet tested: refresh-token lifetime for a server-side session (fallback if short: re-sign-in), refusal of an unassigned user (needs a second account), and the tenant claim value (the identity library maps `tid` to `tenantid`; the real app must check it) | Repeat with the production host name and the real identity library once the platform exists | D6, D12 |
+| S6 | Per-user image storage caps and their failure behaviour | Fill a namespace's image store and confirm only it fails and an alert fires | R8 |
+| S7 | Real memory of both apps on Postgres under the unit limits | Run both images with limits, drive typical use, record RSS | Section 8 |
+| S8 | Installed iOS PWA at a new host name with in-app OIDC | Manual check on a phone with a throwaway namespace | Tasks cutover |
+| S10 | **Partly done.** The chosen region lists Arm burstable sizes (2 vCPU: 4 GiB, 8 GiB and 1 GiB variants) with no restrictions, and Debian 12 and 13 stable arm64 images. At public list prices the Arm sizes are about 19% cheaper per hour than the x86 equivalents of the same memory (re-verify before purchase). Not yet done: the full stack on arm64 | Run the converge container test on an arm64 host | D1, D14 |
+| S9 | Wildcard certificate issuance by the ACME client against the DNS zone, renewal and file-reload | Staging CA first, then production; check expiry alert | D4 |
+
+Open questions for the owner:
+
+- **Q1 (answered):** the owner supplies a domain; it is not recorded here.
+- **Q2 (answered):** teardown of the old production apps is acceptable once the new environment is verified, provided the data is safe. A final export of each database is still taken before deletion.
+- **Q3 (answered):** no second image or scheduled job is expected soon; v1 stays one web container per namespace.
+- **Q4 (answered):** the chosen region, arm64 preferred (S10).
