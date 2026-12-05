@@ -142,7 +142,7 @@ Anything the app wants that is not in the contract is not available in v1.
 - (b) One wildcard certificate via DNS-01 against an Azure DNS zone. The VM's identity gets a role limited to TXT records on that one zone. Needs a DNS-01 client: either a stock-proxy build with a DNS module (a custom, pinned build) or a small standalone ACME client run by a timer that writes the certificate files the proxy reads. Union keeps the wildcard name only.
 - (c) A tunnel or CDN edge terminating TLS (a different vendor and ingress model; it moves the lock-in).
 
-**Decided: (b) with a standalone ACME client**\1The owner supplies the domain (the Azure-provided `cloudapp` name gives one host per public IP and no subdomains, so it cannot give per-app origins; path routing on one host would put all apps in one browser origin, which is rejected). The domain name itself is a host name and stays out of tracked files. Azure DNS adds a platform dependency but only for the TXT challenge and A record; the zone can move.
+**Decided: (b) with a standalone ACME client** (one pinned static binary, same pin-by-hash discipline as the proxy), so the proxy stays stock. The owner supplies the domain (the Azure-provided `cloudapp` name gives one host per public IP and no subdomains, so it cannot give per-app origins; path routing on one host would put all apps in one browser origin, which is rejected). The domain name itself is a host name and stays out of tracked files. Azure DNS adds a platform dependency but only for the TXT challenge and A record; the zone can move.
 
 ## 5. Runtime
 
@@ -242,7 +242,7 @@ Budget test from OPTIONS.md: three small database plus app-plan pairs buy one ge
 | Each ASP.NET app | 120 to 200 MiB idle, cap 256 MiB | Workstation GC, no server GC, `DOTNET_gcConcurrent` off, tiered compilation default |
 | Headroom for a deploy | 300 MiB | Image load and decompress |
 
-With the two apps, about 2.0 to 2.4 GiB is used, leaving room for roughly eight more apps of this shape before the next size. Burstable CPU credits are not a concern for single-user traffic; builds never run on the host. Add a small swap or zram as a safety net. **Plan: a 4 GB class VM in East US 2, data disk sized in tens of GB, re-measure at app four.** **Architecture: arm64 is preferred** (owner), because Azure's Arm sizes are generally cheaper per vCPU and GB; re-verify price and burstable availability in the region before choosing (spike S10). Everything on the host (Debian, Postgres, Podman, Go binaries, .NET) runs natively on arm64. An 8 GB VM is the next step, slightly above the budget in OPTIONS.md.
+With the two apps, about 2.0 to 2.4 GiB is used, leaving room for roughly eight more apps of this shape before the next size. Burstable CPU credits are not a concern for single-user traffic; builds never run on the host. Add a small swap or zram as a safety net. **Plan: a 4 GB class VM in the chosen region, data disk sized in tens of GB, re-measure at app four.** **Architecture: arm64 is preferred** (owner), because Azure's Arm sizes are generally cheaper per vCPU and GB; re-verify price and burstable availability in the region before choosing (spike S10). Everything on the host (Debian, Postgres, Podman, Go binaries, .NET) runs natively on arm64. An 8 GB VM is the next step, slightly above the budget in OPTIONS.md.
 
 ## 9. Observability, alerts, patching
 
@@ -417,7 +417,7 @@ Each is a design input to run only on the owner's say-so.
 | S6 | Per-user image storage caps and their failure behaviour | Fill a namespace's image store and confirm only it fails and an alert fires | R8 |
 | S7 | Real memory of both apps on Postgres under the unit limits | Run both images with limits, drive typical use, record RSS | Section 8 |
 | S8 | Installed iOS PWA at a new host name with in-app OIDC | Manual check on a phone with a throwaway namespace | Tasks cutover |
-| S10 | **Partly done.** East US 2 lists Arm burstable sizes (2 vCPU: 4 GiB, 8 GiB and 1 GiB variants) with no restrictions, and Debian 12 and 13 stable arm64 images. At public list prices the Arm sizes are about 19% cheaper per hour than the x86 equivalents of the same memory (re-verify before purchase). Not yet done: the full stack on arm64 | Run the converge container test on an arm64 host | D1, D14 |
+| S10 | **Partly done.** The chosen region lists Arm burstable sizes (2 vCPU: 4 GiB, 8 GiB and 1 GiB variants) with no restrictions, and Debian 12 and 13 stable arm64 images. At public list prices the Arm sizes are about 19% cheaper per hour than the x86 equivalents of the same memory (re-verify before purchase). Not yet done: the full stack on arm64 | Run the converge container test on an arm64 host | D1, D14 |
 | S9 | Wildcard certificate issuance by the ACME client against the DNS zone, renewal and file-reload | Staging CA first, then production; check expiry alert | D4 |
 
 Open questions for the owner:
@@ -425,4 +425,4 @@ Open questions for the owner:
 - **Q1 (answered):** the owner supplies a domain; it is not recorded here.
 - **Q2 (answered):** teardown of the old production apps is acceptable once the new environment is verified, provided the data is safe. A final export of each database is still taken before deletion.
 - **Q3 (answered):** no second image or scheduled job is expected soon; v1 stays one web container per namespace.
-- **Q4 (answered):** East US 2, arm64 preferred (S10).
+- **Q4 (answered):** the chosen region, arm64 preferred (S10).
