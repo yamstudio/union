@@ -1,0 +1,11 @@
+version: 2
+
+# Weekly update PRs for GitHub Actions (pinned to commit SHAs with the version in a trailing comment).
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]

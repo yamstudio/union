@@ -14,7 +14,7 @@ union: a shared, low-cost, low-maintenance, portable way to host the owner's sma
 As of 2026-12-05: **problem-first; no solution is chosen.** Documented: the problem and constraints, a survey of options, and the owner's answers. Current lean (not a decision): one hardened, auto-updating Linux VM on Azure that pulls OCI images and runs them rootless, with Entra for every kind of auth, a shared Postgres, images stored as blobs, and Terraform plus GitHub CI driving it. Container Apps is the fallback; repeating the per-app pattern is the baseline. Leaving Azure is deferred, and so is backup.
 
 **Next, in order** (ask before designing anything with real tradeoffs):
-1. Merge the first docs PR, then add the data guard (script, pre-commit hook and a CI job); add that job's name to the branch protection.
+1. ~~Data guard~~ (done; add the job name `guard` to the branch protection, an owner setting).
 2. Spikes that gate the design (`docs/OPTIONS.md`, "Open questions"): per-app OS-user peer authentication to Postgres over a unix socket from a rootless container; Azure path-based role conditions for per-app blob prefixes; whether a job-scoped token or the blob route is simpler for image transport.
 3. Draft the v1 scope and build order.
 
@@ -28,13 +28,18 @@ As of 2026-12-05: **problem-first; no solution is chosen.** Documented: the prob
 - `README.md`: one sentence.
 - `docs/PROBLEM.md`, `docs/OPTIONS.md`: the problem statement and the options survey.
 - `.vscode/union.code-workspace`: the VS Code workspace.
-- Nothing else yet (no code, infra or CI).
+- `docs/DESIGN.md`: the platform and per-app design (decisions, risks, spikes). `docs/PG-PORT.md`: the brief for porting tenant apps to Postgres.
+- `scripts/check-no-data.zsh` (the data guard), `scripts/setup-hooks.zsh`, `scripts/test.zsh`; `.githooks/pre-commit`; `tests/*.test.zsh`.
+- `.github/workflows/ci.yml` (job `guard`), `.github/dependabot.yml`.
+- No infra or platform code yet.
 
 ## Environments
 - Dev: WSL2, zsh, Podman. No Azure resources exist for this project yet.
 
 ## Commands
-None yet. Before pushing, re-read your diff for the safety rules above.
+- `scripts/setup-hooks.zsh` (once per clone) enables the data guard as a pre-commit hook. `scripts/check-no-data.zsh -a` scans every tracked file. `scripts/test.zsh` runs the shell tests. `zsh -n <file>` checks syntax.
+- Real private terms (names, domains, codenames) go in `~/.config/union/private-terms` (one per line, mode 600, never committed); the guard also blocks them. CI has no such file, so run the guard locally before pushing.
+- Before pushing, re-read your diff for the safety rules above.
 
 ## Conventions
 - Docs describe the current or desired state and the direction. They hold no spend figures and no codenames.
