@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 ## What this is
-union: a shared, low-cost, low-maintenance, portable way to host the owner's small single-user apps, replacing the per-app Azure database plus App Service pattern. Premise in `README.md`; the problem and constraints in `docs/PROBLEM.md`; the options survey, the owner's answers and the current lean in `docs/OPTIONS.md`. Read those before designing anything.
+union: a shared, low-cost, low-maintenance, portable way to host the owner's small single-user apps, replacing the per-app Azure database plus App Service pattern. The one-line premise is in `README.md`; the problem and constraints in `docs/PROBLEM.md`; the options survey, the owner's answers and the current lean in `docs/OPTIONS.md`. Read those before designing anything.
 
 ## Safety rules (read first)
 - **This repo is public.** Never add a per-app entry, list or registry of apps: apps must be able to self-onboard with nothing changed on the union side (`docs/PROBLEM.md`, "Constraints"). Do not name, describe or hint at any app, repo or project other than the ones already named in `docs/PROBLEM.md`.
@@ -25,7 +25,7 @@ As of 2026-12-05: **problem-first; no solution is chosen.** Documented: the prob
 - **Merge only when told** ("merge"). Before reporting CI green, confirm the run is for the PR's head commit.
 
 ## Layout
-- `README.md`: the premise, in a few lines.
+- `README.md`: one sentence.
 - `docs/PROBLEM.md`, `docs/OPTIONS.md`: the problem statement and the options survey.
 - `.vscode/union.code-workspace`: the VS Code workspace.
 - Nothing else yet (no code, infra or CI).
