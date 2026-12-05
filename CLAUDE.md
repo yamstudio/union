@@ -1,0 +1,45 @@
+# CLAUDE.md
+
+## What this is
+union: a shared, low-cost, low-maintenance, portable way to host the owner's small single-user apps, replacing the per-app Azure database plus App Service pattern. The one-line premise is in `README.md`; the problem and constraints in `docs/PROBLEM.md`; the options survey, the owner's answers and the current lean in `docs/OPTIONS.md`. Read those before designing anything.
+
+## Safety rules (read first)
+- **This repo is public.** Never add a per-app entry, list or registry of apps: apps must be able to self-onboard with nothing changed on the union side (`docs/PROBLEM.md`, "Constraints"). Do not name, describe or hint at any app, repo or project other than the ones already named in `docs/PROBLEM.md`.
+- Never commit tenant, subscription, resource group, account or host names, ids, addresses, keys, tokens, connection strings, e-mail addresses or spend figures. Terraform tfvars, backend config and state are gitignored; real values live outside the working tree, mode 600, or in GitHub environment secrets. Use `example.*` hosts and obvious placeholders.
+- No codenames in tracked files until infrastructure needs them.
+- Before committing, scan what you are about to stage for the above (a guard script is planned, see Status).
+- Never create tags or releases, run or approve release or deploy workflows, `terraform apply`, or touch cloud resources unasked. `terraform plan` and read-only `az` and `gh` calls are fine when the owner asks.
+
+## Status and next steps
+As of 2026-12-05: **problem-first; no solution is chosen.** Documented: the problem and constraints, a survey of options, and the owner's answers. Current lean (not a decision): one hardened, auto-updating Linux VM on Azure that pulls OCI images and runs them rootless, with Entra for every kind of auth, a shared Postgres, images stored as blobs, and Terraform plus GitHub CI driving it. Container Apps is the fallback; repeating the per-app pattern is the baseline. Leaving Azure is deferred, and so is backup.
+
+**Next, in order** (ask before designing anything with real tradeoffs):
+1. Merge the first docs PR, then add the data guard (script, pre-commit hook and a CI job); add that job's name to the branch protection.
+2. Spikes that gate the design (`docs/OPTIONS.md`, "Open questions"): per-app OS-user peer authentication to Postgres over a unix socket from a rootless container; Azure path-based role conditions for per-app blob prefixes; whether a job-scoped token or the blob route is simpler for image transport.
+3. Draft the v1 scope and build order.
+
+## Working preferences (from the owner)
+- **A question gets an answer in text.** Change files, commit or push only when asked.
+- **Never invent an auth scheme.** All auth uses Entra (sign-in, deploy, host access).
+- **Do not over-slice PRs.** Prerequisites that belong together go in one PR.
+- **Merge only when told** ("merge"). Before reporting CI green, confirm the run is for the PR's head commit.
+
+## Layout
+- `README.md`: one sentence.
+- `docs/PROBLEM.md`, `docs/OPTIONS.md`: the problem statement and the options survey.
+- `.vscode/union.code-workspace`: the VS Code workspace.
+- Nothing else yet (no code, infra or CI).
+
+## Environments
+- Dev: WSL2, zsh, Podman. No Azure resources exist for this project yet.
+
+## Commands
+None yet. Before pushing, re-read your diff for the safety rules above.
+
+## Conventions
+- Docs describe the current or desired state and the direction. They hold no spend figures and no codenames.
+- Shell: idiomatic zsh. Shebang `#!/usr/bin/env zsh`, then `emulate -L zsh` and `setopt err_exit no_unset pipe_fail`. Use `zparseopts`, `$+commands[cmd]`, `print -u2`; `if` blocks, not `[[ ]] && cmd`; no `which`, no `echo` flags, no backticks. Anything that changes the system is idempotent, backs up rather than overwrites, and supports `-n` (dry run) and `-h`. Check syntax with `zsh -n`. Scripts that run on a bare VM use bash.
+- Tests for logic in the same change as the code.
+
+## Git workflow
+`master` is protected (PR required, branch up to date, admins included, no force-push, no deletion). Releases are immutable, and `v*` tags are locked by a ruleset (only repo admins can create them). Branch off `master`, open a PR, squash-merge (the squash title ends with `(#N)`); branches delete on merge. There are no required checks yet; add each new job's name to the protection when the job lands (owner-owned GitHub setting). Claude merges only when the owner says so. Commit messages: short imperative summary.
