@@ -1,0 +1,14 @@
+{
+  "folders": [
+    {
+      "path": ".."
+    }
+  ],
+  "settings": {},
+  "extensions": {
+    "recommendations": [
+      "hashicorp.terraform",
+      "github.vscode-github-actions"
+    ]
+  }
+}
