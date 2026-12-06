@@ -4,8 +4,8 @@
 # reachable from another network (80 and others are not), per-uid egress denial binds, Postgres has no TCP listener, and spike S1:
 # a rootless child container started with --userns=keep-id authenticates to Postgres by peer uid over the mounted socket, another
 # user and a child without keep-id are refused.
-# It also drives a fake namespace through the real deploy API, helper and host layer (deploy/cmd/e2ed; only Entra's key endpoint and
-# the storage service are stubbed): first deploy, a second deploy, a failed health check restoring the previous version, a failed
+# It also drives a fake namespace through the real deploy services, installed by converge and reached through the edge (deploy/cmd/e2estub
+# stands in only for Entra's key endpoint, the storage service and the instance identity): first deploy, a second deploy, a failed health check restoring the previous version, a failed
 # migration, rollback, a label conflict, token forgeries over HTTP, and a failed first deployment that must not keep running.
 # Not proven here: the real Azure metadata address, the rootless network helper (S2), real certificates and CDN.
 #
@@ -38,7 +38,9 @@ podman save -o $tmp/child.tar $child
 # The deploy harness and the fake app, as static binaries (Go runs in a container: it is not installed on the dev host).
 mkdir -p $tmp/bin $tmp/appctx $tmp/blobs
 podman run --rm -v ${here:h:h}/deploy:/src:ro,Z -v $tmp/bin:/out:Z -e CGO_ENABLED=0 -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod -w /src \
-  docker.io/library/golang:1.25 sh -c 'go build -o /out/e2ed ./cmd/e2ed && go build -o /out/e2eapp ./cmd/e2eapp' > /dev/null
+  docker.io/library/golang:1.25 sh -c 'for c in e2estub e2eapp union-deploy-api union-deploy-helper union-healthd; do go build -o /out/$c ./cmd/$c || exit 1; done' > /dev/null
+typeset -A binsha
+for b in union-deploy-api union-deploy-helper union-healthd; do binsha[$b]=$(sha256sum $tmp/bin/$b | cut -d' ' -f1); done
 cp $tmp/bin/e2eapp $tmp/appctx/e2eapp
 cp $here/e2e-api.sh $tmp/e2e-api.sh
 oidA=11111111-1111-4111-8111-111111111111
@@ -70,6 +72,9 @@ check() { # check <description> <command>
   if eval "$2" > /dev/null 2>&1; then print -- "PASS: $1"; else print -- "FAIL: $1"; fail=1; fi
 }
 bundle() { podman exec -e UNION_PATCH=dry-run $name bash /ops/bundle.sh "$@" }
+# A real host's root mount is shared, so mounts that logind makes later (/run/user/<uid>) appear inside sandboxed services. The nested
+# container's root is private; without this the sandboxed helper would see an empty /run/user/<uid>.
+sh 'mount --make-rshared /' > /dev/null
 
 bundle > $tmp/run1.txt 2>&1 && rc=0 || rc=$?
 if (( rc )); then tail -15 $tmp/run1.txt >&2; fi
@@ -206,25 +211,55 @@ sh "systemctl stop lblobd limds" > /dev/null
 check "a plain http storage URL is refused" "! podman exec -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge $name bash /ops/bundle.sh > $tmp/e.txt 2>&1 && grep -q 'https' $tmp/e.txt"
 
 
-# ---- The deploy path: a fake namespace through the real API, helper and host layer -------------------------------------------
-# The harness is the real code with two stand-ins (Entra's key endpoint, the storage service). Namespace A deploys the fake app.
-# Sub-id ranges are small and inside this container's own user namespace; the outer ids above 40000 are free.
-sh 'cp /ops/e2e-api.sh /tmp/e2e-api.sh; chmod 755 /tmp/e2e-api.sh
-    systemd-run -q --unit=e2ed /ops/bin/e2ed -blobdir /ops/blobs -tokens /tmp/tok -oid-a '$oidA' -oid-b '$oidB' -subid-base 40000 -subid-size 2000 -storage-driver vfs -probe-timeout 20s' > /dev/null
-for i in {1..30}; do if sh 'test -e /tmp/tok/ready'; then break; fi; sleep 1; done
+# ---- The deploy path: a fake namespace through the real services ---------------------------------------------------------------
+# Converge installs the real parser, helper and healthd from /ops/bin (pinned by sha256). Only three things are stood in for, by
+# e2estub: Entra's signing keys and the storage service (HTTPS, a throwaway certificate handed to the services through SSL_CERT_FILE
+# in a test-only drop-in) and the instance identity (loopback). Sub-id ranges are small and inside this container's user namespace.
+tenant=00000000-0000-0000-0000-000000000000
+audid=00000000-0000-0000-0000-0000000000aa
+sh 'mkdir -p /var/lib/e2e; systemd-run -q --unit=e2estub /ops/bin/e2estub -blobdir /ops/blobs -out /var/lib/e2e -tenant '$tenant' -aud-uri api://union-example -oid-a '$oidA' -oid-b '$oidB > /dev/null
+for i in {1..30}; do if sh 'test -e /var/lib/e2e/tok/ready'; then break; fi; sleep 1; done
+sh 'cp /ops/e2e-api.sh /tmp/e2e-api.sh; chmod 755 /tmp/e2e-api.sh'
+depenv=(-e UNION_DEPLOY_TENANT=$tenant -e UNION_DEPLOY_AUDIENCE_URI=api://union-example -e UNION_DEPLOY_AUDIENCE_ID=$audid
+        -e UNION_IMAGES_URL=https://127.0.0.1:8481/images -e UNION_LOGIN_URL=https://127.0.0.1:8481 -e UNION_IDENTITY_ENDPOINT=http://127.0.0.1:8482/imds
+        -e UNION_DEPLOY_BIN_DIR=/ops/bin -e UNION_DEPLOY_SHA256_API=$binsha[union-deploy-api] -e UNION_DEPLOY_SHA256_HELPER=$binsha[union-deploy-helper]
+        -e UNION_DEPLOY_SHA256_HEALTHD=$binsha[union-healthd] -e UNION_PATCH=dry-run)
+bundle_dep() { podman exec $depenv $name bash /ops/bundle.sh "$@" }
+check "a binary that does not match its pinned sha256 is refused" "! podman exec $depenv -e UNION_DEPLOY_SHA256_API=$(printf %064d 0) $name bash /ops/bundle.sh > $tmp/d0.txt 2>&1 && grep -q 'does not match its pinned' $tmp/d0.txt"
+check "a plain http images URL is refused" "! podman exec $depenv -e UNION_IMAGES_URL=http://x.example.net/i $name bash /ops/bundle.sh > $tmp/d1.txt 2>&1 && grep -q 'https' $tmp/d1.txt"
+bundle_dep > $tmp/dep1.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -15 $tmp/dep1.txt >&2; fi
+check "converge with the deploy service installs and starts it" "[[ $rc == 0 ]] && grep -q 'union-deploy-api started' $tmp/dep1.txt && grep -q 'union-deploy-helper started' $tmp/dep1.txt && ! grep -q FAIL $tmp/dep1.txt"
+sh 'for u in union-deploy-helper union-deploy-api; do mkdir -p /etc/systemd/system/$u.service.d; printf "[Service]\nEnvironment=SSL_CERT_FILE=/var/lib/e2e/stub.pem\n" > /etc/systemd/system/$u.service.d/test.conf; done
+    printf "ExecStart=\nExecStart=/opt/union/bin/union-deploy-helper -storage-driver vfs -subid-base 40000 -subid-size 2000 -probe-timeout 20s\n" >> /etc/systemd/system/union-deploy-helper.service.d/test.conf
+    systemctl daemon-reload; systemctl restart union-deploy-helper union-deploy-api; sleep 2' > /dev/null
+check "the deploy parser does not run as root and the helper does" "[[ \"\$(sh 'ps -o user:32= -C union-deploy-api')\" == union-deploy ]] && [[ \"\$(sh 'ps -o user:32= -C union-deploy-helper')\" == root ]]"
+check "systemd-analyze rates the parser's sandbox under 3.0" "sh 'systemd-analyze security union-deploy-api.service --no-pager | tail -1' | tee $tmp/sec.txt | grep -qE 'exposure level for [^:]*: ([0-2]\\.[0-9]) '"
+print -- "$(<$tmp/sec.txt)"
+check "the helper socket is closed to ordinary users" "! sh 'runuser -u s1app -- socat -T2 - UNIX-CONNECT:/run/union/helper.sock < /dev/null'"
+check "the parser's user can connect and a malformed request is answered as a failure" "sh 'echo garbage | runuser -u union-deploy -- socat -T3 - UNIX-CONNECT:/run/union/helper.sock' | grep -q '\"failed\":true'"
+check "root can open the socket but is never served (the kernel's peer uid is checked)" "[[ -z \"\$(sh 'echo {} | socat -T3 - UNIX-CONNECT:/run/union/helper.sock')\" ]]"
+check "no health status yet: /healthz is a bare 503 through the edge" "[[ \"\$(sh 'rm -f /run/union/health; curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz')\" == 503 ]]"
+sh 'systemctl start union-healthd.service' > /dev/null || true
+check "after healthd runs, /healthz is 200 through the edge" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz')\" == 200 ]]"
+check "a stale health status reads as unhealthy" "[[ \"\$(sh 'touch -d \"20 minutes ago\" /run/union/health; curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz')\" == 503 ]]"
+sh 'systemctl start union-healthd.service' > /dev/null || true
+check "the deploy API is not reachable without the client certificate" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 https://deploy.example.com/v1/deployments'"
+check "only /healthz and /v1/ are proxied; any other path on the deploy host is closed" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/other'"
+check "an oversized body is refused at the edge" "[[ \"\$(sh 'head -c 100000 /dev/zero | curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key --data-binary @- https://deploy.example.com/v1/deployments')\" == 413 ]]"
+check "converge with the deploy service again changes nothing" "bundle_dep > $tmp/dep2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/dep2.txt"
 api()  { sh "/tmp/e2e-api.sh ${(j: :)${(@qq)@}}" }
 body() { # body <version> [env json]
   local v=$1 env=${2:-'{}'}
   print -r -- "{\"blob\":\"$oidA/app-$v-${sha[$v]}.tar.gz\",\"sha256\":\"${sha[$v]}\",\"env\":$env}"
 }
 bodyB() { local env=${2:-'{}'}; print -r -- "{\"blob\":\"$oidB/app-$1-${sha[$1]}.tar.gz\",\"sha256\":\"${sha[$1]}\",\"env\":$env}" }
-check "the API answers /healthz" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} http://127.0.0.1:8480/healthz')\" == 200 ]]"
 
 # Token forgeries over HTTP: every one is a bare 401 with an empty body, and nothing is created.
 for t in none forged_audience forged_issuer forged_role forged_expired forged_user forged_none forged_hs256 forged_key forged_kid; do
   check "forged token '$t' is refused with an empty 401" "[[ \"\$(api call $t POST /v1/deployments '$(body v1)')\" == '401 ' ]]"
 done
-check "a garbage bearer value is refused" "[[ \"\$(sh \"curl -s -o /dev/null -w %{http_code} -H 'Authorization: Bearer x.y.z' -d '{}' http://127.0.0.1:8480/v1/deployments\")\" == 401 ]]"
+check "a garbage bearer value is refused" "[[ \"\$(sh \"curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -H 'Authorization: Bearer x.y.z' -d '{}' https://deploy.example.com/v1/deployments\")\" == 401 ]]"
 check "the forgeries created no user, no unit and no edge block" "! sh 'getent passwd e2eapp; test -e /etc/union/edge.d/e2eapp.conf'"
 check "a blob under another namespace's prefix is a 400" "[[ \"\$(api call a POST /v1/deployments '$(bodyB v1)')\" == '400 ' ]]"
 check "a body with a bad sha256 is a 400" "[[ \"\$(api call a POST /v1/deployments '{\"blob\":\"$oidA/app-v1-${sha[v1]}.tar.gz\",\"sha256\":\"zz\"}')\" == '400 ' ]]"
@@ -302,12 +337,12 @@ check "it has no edge block" "! sh 'test -e /etc/union/edge.d/e2efail.conf'"
 check "the edge configuration still validates" "sh 'nginx -t'"
 
 # Nothing secret in the logs: neither tokens nor the storage token.
-sh 'journalctl -u e2ed --no-pager > /tmp/e2ed.log'
-check "no token and no storage credential in the harness log" "! sh 'for f in /tmp/tok/a /tmp/tok/b /tmp/tok/forged_*; do grep -qF \"\$(cat \$f)\" /tmp/e2ed.log && exit 0; done; grep -q stub-storage-token /tmp/e2ed.log'"
+sh 'journalctl -u union-deploy-api -u union-deploy-helper -u e2estub --no-pager > /tmp/e2ed.log'
+check "no token and no storage credential in the harness log" "! sh 'for f in /var/lib/e2e/tok/a /var/lib/e2e/tok/b /var/lib/e2e/tok/forged_*; do grep -qF \"\$(cat \$f)\" /tmp/e2ed.log && exit 0; done; grep -q stub-storage-token /tmp/e2ed.log'"
 check "the harness log recorded the auth refusals by reason" "sh 'grep -q \"auth refused\" /tmp/e2ed.log'"
-sh 'systemctl stop e2ed' > /dev/null || true
+sh 'systemctl stop e2estub' > /dev/null || true
 
-bundle > $tmp/run4.txt 2>&1 && rc=0 || rc=$?
+bundle_dep > $tmp/run4.txt 2>&1 && rc=0 || rc=$?
 check "a second run after all this still changes nothing" "[[ $rc == 0 ]] && grep -q \"converge: 0 change\" $tmp/run4.txt"
 if (( rc )) || ! grep -q "converge: 0 change" $tmp/run4.txt; then grep -E "changed|FAIL|converge" $tmp/run4.txt >&2; fi
 

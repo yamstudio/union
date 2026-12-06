@@ -9,6 +9,11 @@
 #   UNION_ORIGIN_CERT_FILE / UNION_CLIENT_CA_FILE  local PEM files (otherwise read from UNION_EDGE_BLOB_URL)
 #   UNION_EDGE_BLOB_URL      https URL of the platform storage prefix holding origin.pem and client-ca.pem (read with the host identity)
 #   UNION_PATCH              apply | dry-run (default apply; dry-run skips the package upgrade, test only)
+#   Deploy service (all of the first four enable it; none is a secret, and none is ever committed):
+#   UNION_DEPLOY_TENANT, UNION_DEPLOY_AUDIENCE_URI, UNION_DEPLOY_AUDIENCE_ID, UNION_IMAGES_URL (https URL of the images container)
+#   UNION_DEPLOY_SHA256_API / _HELPER / _HEALTHD   expected sha256 of each binary (required when enabled; checked before install)
+#   UNION_DEPLOY_BIN_DIR     local directory holding the three binaries (otherwise read from UNION_EDGE_BLOB_URL/bin/)
+#   UNION_LOGIN_URL, UNION_IDENTITY_ENDPOINT        optional overrides (identity endpoint: loopback or link-local only; test)
 set -euo pipefail
 umask 022
 export DEBIAN_FRONTEND=noninteractive
@@ -37,6 +42,23 @@ blob_url=${UNION_EDGE_BLOB_URL:-}
 if [[ -n $blob_url ]]; then
   [[ $blob_url =~ ^https://[a-z0-9.-]+(/[A-Za-z0-9._/-]*)?$ || ( ${UNION_TEST_ALLOW_HTTP:-} == 1 && $blob_url =~ ^http://[a-z0-9.:-]+(/[A-Za-z0-9._/-]*)?$ ) ]] \
     || die "UNION_EDGE_BLOB_URL must be an https URL"
+fi
+dep_tenant=${UNION_DEPLOY_TENANT:-}; dep_aud_uri=${UNION_DEPLOY_AUDIENCE_URI:-}; dep_aud_id=${UNION_DEPLOY_AUDIENCE_ID:-}; images_url=${UNION_IMAGES_URL:-}
+login_url=${UNION_LOGIN_URL:-}; imds_ep=${UNION_IDENTITY_ENDPOINT:-}; bin_dir=${UNION_DEPLOY_BIN_DIR:-}
+deploy_enabled=0
+if [[ -n $dep_tenant$dep_aud_uri$dep_aud_id$images_url ]]; then
+  guid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+  [[ $dep_tenant =~ $guid && $dep_aud_id =~ $guid ]]                       || die "UNION_DEPLOY_TENANT and UNION_DEPLOY_AUDIENCE_ID must be GUIDs"
+  [[ $dep_aud_uri =~ ^api://[A-Za-z0-9._-]{1,128}$ ]]                       || die "UNION_DEPLOY_AUDIENCE_URI must be api://<name>"
+  [[ $images_url =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-])?$ ]] || die "UNION_IMAGES_URL must be an https URL without a trailing slash"
+  [[ -z $login_url || $login_url =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?$ ]] || die "UNION_LOGIN_URL must be an https origin"
+  [[ -z $imds_ep || $imds_ep =~ ^http://(169\.254\.169\.254|127\.0\.0\.1:[0-9]{1,5})(/[a-z0-9/_-]*)?$ ]] || die "UNION_IDENTITY_ENDPOINT must be loopback or link-local"
+  [[ -z $bin_dir || $bin_dir =~ ^/[A-Za-z0-9._/-]+$ ]]                      || die "UNION_DEPLOY_BIN_DIR must be an absolute path"
+  declare -A dep_sha=([union-deploy-api]=${UNION_DEPLOY_SHA256_API:-} [union-deploy-helper]=${UNION_DEPLOY_SHA256_HELPER:-} [union-healthd]=${UNION_DEPLOY_SHA256_HEALTHD:-})
+  for b in "${!dep_sha[@]}"; do
+    [[ ${dep_sha[$b]} =~ ^[0-9a-f]{64}$ ]] || die "a sha256 for $b is required (UNION_DEPLOY_SHA256_*)"
+  done
+  deploy_enabled=1
 fi
 case $mode in apply | verify | print-edge-config) ;; *) die "usage: converge.sh [apply|verify|print-edge-config]" ;; esac
 
@@ -89,6 +111,36 @@ table inet union {
 NFT
 }
 
+deploy_server() {
+  # Platform host. Without the deploy service only the generic health answer exists; with it, /healthz and /v1/ go to the parser on
+  # loopback (small bodies only) and anything else is closed.
+  if ((deploy_enabled)); then
+    cat <<DEP
+	# Platform host: the deploy parser on loopback.
+	server {
+		listen 443 ssl;
+		server_name deploy.${domain};
+		if (\$ssl_client_verify != SUCCESS) { return 444; }
+		client_max_body_size 32k;
+		location = /healthz { proxy_pass http://127.0.0.1:8480; proxy_set_header Host \$host; }
+		location /v1/ { proxy_pass http://127.0.0.1:8480; proxy_set_header Host \$host; proxy_read_timeout 30s; }
+		location / { return 444; }
+	}
+DEP
+  else
+    cat <<DEP
+	# Platform host: the generic health answer (the deploy service is not enabled).
+	server {
+		listen 443 ssl;
+		server_name deploy.${domain};
+		if (\$ssl_client_verify != SUCCESS) { return 444; }
+		location = /healthz { return 200; }
+		location / { return 444; }
+	}
+DEP
+  fi
+}
+
 edge_config() {
   # The edge: nginx from the distro (security updates arrive unattended). It serves only connections that present the per-zone client
   # certificate (authenticated origin pulls); everything else, and every unknown host, is closed without a response. Per-label blocks
@@ -123,14 +175,7 @@ http {
 		server_name _;
 		return 444;
 	}
-	# Platform host: the generic health answer (the deploy service is proxied here once it exists).
-	server {
-		listen 443 ssl;
-		server_name deploy.${domain};
-		if (\$ssl_client_verify != SUCCESS) { return 444; }
-		location = /healthz { return 200; }
-		location / { return 444; }
-	}
+$(deploy_server)
 	include /etc/union/edge.d/*.conf;
 }
 EDGE
@@ -359,6 +404,141 @@ UNIT
     systemctl disable --now nginx >/dev/null 2>&1
     changed "nginx stopped (no origin certificate or client CA yet)"
   fi
+
+  # --- deploy service: parser (unprivileged), helper (root, one socket), healthd (timer) ---------------------------------------
+  if ((deploy_enabled)); then
+    getent group union-deploy >/dev/null || { groupadd --system union-deploy; changed "group union-deploy"; }
+    id -nG union-deploy | tr ' ' '\n' | grep -qx union-deploy || { usermod -aG union-deploy union-deploy; changed "union-deploy joined group union-deploy"; }
+    install -d -m 0755 -o root -g root /opt/union/bin
+    install -d -m 0700 -o root -g root /var/lib/union/work
+    wrote=0
+    write_file /etc/tmpfiles.d/union.conf 0644 root:root <<'TMPF'
+# managed by union converge
+d /run/union 0755 root root -
+TMPF
+    systemd-tmpfiles --create /etc/tmpfiles.d/union.conf
+    # Binaries: from a local directory or the platform storage, and only with the sha256 the release names.
+    for b in union-deploy-api union-deploy-helper union-healthd; do
+      src=$cand_dir/$b
+      if [[ -n $bin_dir ]]; then cp -- "$bin_dir/$b" "$src" || die "binary $b not found in $bin_dir"; else fetch_blob "bin/$b" "$src"; fi
+      [[ $(sha256sum "$src" | cut -d' ' -f1) == "${dep_sha[$b]}" ]] || die "binary $b does not match its pinned sha256"
+      if ! cmp -s "$src" "/opt/union/bin/$b"; then
+        install -m 0755 -o root -g root "$src" "/opt/union/bin/$b.new"; mv -f "/opt/union/bin/$b.new" "/opt/union/bin/$b"
+        changed "/opt/union/bin/$b"; wrote=1
+      fi
+    done
+    write_file /etc/union/deploy.conf 0644 root:root <<CONF
+# managed by union converge: no secrets
+tenant=$dep_tenant
+audience-uri=$dep_aud_uri
+audience-id=$dep_aud_id
+images-url=$images_url
+domain=$domain
+${login_url:+login-url=$login_url}
+${imds_ep:+identity-endpoint=$imds_ep}
+CONF
+    # The helper is root, and its child processes (rootless podman) need the setuid newuidmap and newgidmap, so NoNewPrivileges stays
+    # off and the sandbox is the part that does not interfere: a read-only /usr and /boot, private /tmp, no kernel modules or clock.
+    # /etc stays writable (ProtectSystem=yes, not strict with a read-write bind): the shadow tools lock files there with hard links,
+    # which a separate bind mount breaks.
+    write_file /etc/systemd/system/union-deploy-helper.service 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+Description=union deploy helper (privileged)
+After=network-online.target postgresql.service
+Wants=network-online.target
+[Service]
+ExecStart=/opt/union/bin/union-deploy-helper
+Restart=on-failure
+RestartSec=2
+ProtectSystem=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryMax=768M
+TasksMax=512
+[Install]
+WantedBy=multi-user.target
+UNIT
+    write_file /etc/systemd/system/union-deploy-api.service 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+Description=union deploy API (unprivileged parser)
+After=network-online.target union-deploy-helper.service
+Wants=network-online.target union-deploy-helper.service
+[Service]
+User=union-deploy
+Group=union-deploy
+ExecStart=/opt/union/bin/union-deploy-api
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+MemoryMax=192M
+TasksMax=256
+[Install]
+WantedBy=multi-user.target
+UNIT
+    write_file /etc/systemd/system/union-healthd.service 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+Description=union host health check
+[Service]
+Type=oneshot
+ExecStart=/opt/union/bin/union-healthd
+ProtectSystem=strict
+ReadWritePaths=/run/union /var/lib/union
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+NoNewPrivileges=yes
+MemoryMax=128M
+UNIT
+    write_file /etc/systemd/system/union-healthd.timer 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+Description=union host health check, every minute
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=60s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
+UNIT
+    if ((wrote)); then systemctl daemon-reload; fi
+    systemctl enable union-deploy-helper.service union-deploy-api.service union-healthd.timer >/dev/null 2>&1
+    for u in union-deploy-helper union-deploy-api; do
+      if ! systemctl is-active --quiet "$u"; then systemctl start "$u"; changed "$u started"
+      elif ((wrote)); then systemctl restart "$u"; changed "$u restarted"; fi
+    done
+    systemctl is-active --quiet union-healthd.timer || { systemctl start union-healthd.timer; changed "union-healthd.timer started"; }
+  fi
 fi
 
 # --- verify ------------------------------------------------------------------------------------------------------------------
@@ -394,6 +574,13 @@ if [[ -s $tls/origin.crt && -s $tls/client-ca.pem ]]; then
   expect "nginx active" systemctl is-active --quiet nginx
   expect "edge config validates" nginx -t
   expect "edge requires the client certificate" grep -q 'ssl_verify_client optional' /etc/nginx/nginx.conf
+fi
+if ((deploy_enabled)); then
+  for u in union-deploy-helper union-deploy-api; do expect "$u active" systemctl is-active --quiet "$u"; done
+  expect "healthd timer active" systemctl is-active --quiet union-healthd.timer
+  expect "the helper socket is root-owned, group union-deploy, mode 660" bash -c '[[ $(stat -c "%U:%G:%a" /run/union/helper.sock) == root:union-deploy:660 ]]'
+  expect "the parser does not run as root" bash -c '[[ $(ps -o user:32= -C union-deploy-api) == union-deploy ]]'
+  expect "the parser listens on loopback only" bash -c '! ss -ltnH | awk "{print \$4}" | grep -E ":8480\$" | grep -vqE "^(127\.0\.0\.1):"'
 fi
 expect "postgresql active" systemctl is-active --quiet postgresql
 expect "automatic reboot policy set" grep -q 'Automatic-Reboot "true"' /etc/apt/apt.conf.d/52union-unattended
