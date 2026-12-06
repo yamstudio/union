@@ -119,7 +119,7 @@ deploy_server() {
 	# Platform host: the deploy parser on loopback.
 	server {
 		listen 443 ssl;
-		server_name deploy.${domain};
+		server_name union.${domain};
 		if (\$ssl_client_verify != SUCCESS) { return 444; }
 		client_max_body_size 32k;
 		location = /healthz { proxy_pass http://127.0.0.1:8480; proxy_set_header Host \$host; }
@@ -132,7 +132,7 @@ DEP
 	# Platform host: the generic health answer (the deploy service is not enabled).
 	server {
 		listen 443 ssl;
-		server_name deploy.${domain};
+		server_name union.${domain};
 		if (\$ssl_client_verify != SUCCESS) { return 444; }
 		location = /healthz { return 200; }
 		location / { return 444; }

@@ -34,7 +34,7 @@ var (
 var reservedEnv = map[string]bool{"APP_SOCKET": true, "ASPNETCORE_URLS": true, "ASPNETCORE_HTTP_PORTS": true, "ASPNETCORE_HTTPS_PORTS": true, "DOTNET_STARTUP_HOOKS": true, "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES": true, "DOTNET_ADDITIONAL_DEPS": true}
 
 // reservedLabels cannot be claimed by an app.
-var reservedLabels = map[string]bool{"deploy": true, "www": true, "health": true, "admin": true, "api": true, "mail": true}
+var reservedLabels = map[string]bool{"union": true, "deploy": true, "www": true, "health": true, "admin": true, "api": true, "mail": true}
 
 // Deployment is a validated create request.
 type Deployment struct {

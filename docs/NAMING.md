@@ -13,6 +13,7 @@ The project is **union** (what it is). It is deployed as **Unicorn** (what exist
 | Terraform state key | codename | `<codename>.tfstate` (one container per layer) |
 | Repository, docs, README | project | `yamstudio/union` |
 | On-host paths, users, units, binaries, nftables table, env vars | project | `/opt/union`, `union-deploy-api`, `UNION_*` |
+| The deploy endpoint's host name | project | `union.<domain>`, beside each app's own `<label>.<domain>`; the label `union` is reserved |
 | Per-app host names, namespaces, labels, Postgres roles | the app's own label, never ours | `<label>.example.com` |
 | GitHub environments, job names, secret and variable names, tags | neither | `release`, `deploy`, `v1.2.3` |
 
