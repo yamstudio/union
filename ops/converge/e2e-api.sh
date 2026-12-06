@@ -5,8 +5,8 @@
 #   e2e-api.sh rollback <token> <id>                      POST a rollback of <id>'s namespace, wait, print "<state> <id>"
 set -euo pipefail
 # Through the real edge: the per-zone client certificate and the public host name, as the CDN would.
-api=https://deploy.example.com
-curl_edge=(--cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key)
+api=https://union.example.com
+curl_edge=(--cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key)
 
 call() { # call <token|none> <METHOD> <path> [json]
   local tok=$1 method=$2 path=$3 body=${4:-} code

@@ -63,7 +63,7 @@ Other facts that shape the design:
  ┌─────────────────────────── one Linux VM (Azure, static IP, NSG: 443 only) ──────────────────────┐
  │  edge: TLS + reverse proxy (distro nginx, D16)                                                   │
  │    <label>.example.com  ──unix socket──►  app container (rootless, unix user per namespace)      │
- │    deploy.example.com   ──loopback────►  deploy-api (unprivileged parser)                        │
+ │    union.example.com   ──loopback────►  deploy-api (unprivileged parser)                        │
  │                                              │ local socket                                       │
  │                                              ▼                                                   │
  │                                         deploy-helper (privileged, fixed verbs only)             │
@@ -215,7 +215,7 @@ Units restart on failure; the user instances linger across boot; the helper writ
 
 ### 7.1 Contract
 
-One host name (`deploy.example.com`), one prefix `/v1`. Everything denied by default.
+One host name (`union.example.com`), one prefix `/v1`. Everything denied by default.
 
 | Verb | Request | Effect |
 |---|---|---|
@@ -268,7 +268,7 @@ With the two apps, about 2.0 to 2.4 GiB is used, leaving room for roughly eight 
 
 ### 9.1 Health
 
-- **External probe:** an availability test from outside the VM against `https://deploy.example.com/healthz` (no tenant names; a generic host health). It alerts on failure or on a certificate nearing expiry.
+- **External probe:** an availability test from outside the VM against `https://union.example.com/healthz` (no tenant names; a generic host health). It alerts on failure or on a certificate nearing expiry.
 - **Host aggregate (`healthd`, a timer):** disk (data and OS) free space, memory pressure, failed units, Postgres up and certificate days left (these are fatal), and, as signals that never make `/healthz` fail: a pending `reboot-required` older than 72 hours, the last converge verification (`/var/lib/union/converge-verify`, written by converge's verify step; stale after 45 days or last failed) and the failure burst (ten failed or refused audit events in fifteen minutes). Each unhealthy app is a signal too. It sets `/healthz` to `200` only if the host as a whole is healthy (apps unhealthy only degrades, never reveals names publicly).
 - **Per-app health:** the helper's post-deploy check and a periodic `healthd` probe call each app's descriptor health path over its socket (never through Entra). Per-app detail goes to the journal, not to the public endpoint.
 
@@ -449,7 +449,7 @@ Tasks first (empty database), budget second (data), one at a time.
 - **Helper socket.** `/run/union/helper.sock`, root-owned, group `union-deploy`, mode 0660, and the helper reads the peer's uid from the kernel before it reads a byte and serves only the parser's uid (so even root is closed out). One JSON line in (the validated namespace and deployment), progress lines out, one final line; a failure carries no detail back. The helper validates everything again and does not tie a running job to the connection.
 - **Health.** `healthd` checks disk space, memory, Postgres, the origin certificate's days left, failed units, a pending reboot, the last converge verification, the failure burst and each app's health path; only a fatal failure (not an unhealthy app) makes the host unhealthy. It writes one word to a world-readable file; `/healthz` answers a bare 200 only if the word is `ok` and the file is fresh (a dead `healthd` reads as unhealthy). Per-app detail goes to the journal.
 - **Reconcile.** At every helper start (beside the server, so a deploy for a namespace waits only for that namespace's lock) the helper walks the label table and, for each label whose record has a current image, runs the same idempotent steps a deployment uses: `EnsureUser` (recorded uid, deterministic sub-ids, directories, tmpfiles entry, linger), `EnsureDatabase`, then for the current and previous images `HasImage` and, when the store lacks it, the archive named in the record (`cur_blob`, `cur_sha`, `prev_blob`, `prev_sha`, written by every deploy and swapped by rollback) is downloaded with the host identity, checked against the recorded sha256, scanned (it must describe the same label) and loaded, and the loaded image id must equal the recorded one; anything else is refused and that label stays down. A service already running with its image present is left alone (no restart at helper start); otherwise `Start` rewrites the root-owned unit and environment file and the app is probed, and only then is the edge block checked or rewritten. No dump, no migration, no change to the record. One label's failure never stops the others; errors name the label and step only. The previous image is loaded best-effort (it only serves a rollback). Records written before the archive fields existed have no archive to fetch: such a label needs one deploy.
-- **Edge.** With the deploy service enabled, `deploy.<domain>` proxies `/healthz` and `/v1/` to the parser on loopback with a 32 KiB body cap, and closes everything else.
+- **Edge.** With the deploy service enabled, `union.<domain>` proxies `/healthz` and `/v1/` to the parser on loopback with a 32 KiB body cap, and closes everything else.
 - **Container test.** converge installs the real services and the test drives namespace A through the real edge and API (`deploy/cmd/e2estub` stands in only for Entra's key endpoint, the storage service and the instance identity, on loopback; its throwaway certificate reaches the services through a test-only drop-in): first deploy, second deploy, a failed health check restoring the previous version and environment, a failed migration leaving the running version alone, rollback, a rebuilt OS disk (user, home, unit, environment files, tmpfiles entry, edge block and sub-ids removed, helper restarted: the namespace returns with its uid, version, environment and edge block, and a rollback still works), a label conflict from a second namespace, a failed first deployment that is stopped, unexposed and not enabled, ten forged tokens over HTTP, the helper socket closed to other users and to root, `/healthz` states, and socket, directory, environment-file and database isolation between namespaces. `deploy/cmd/e2eapp` is the fake tenant image.
 
 **Remaining work in `deploy/`** (tracked here; none blocks the next step):

@@ -185,16 +185,16 @@ curl_edge() { # curl_edge <host> <client> <extra curl args>: through the real ed
   local host=$1 client=$2; shift 2
   sh "curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve $host:443:127.0.0.1 ${client:+--cert /tmp/pki/$client.pem --key /tmp/pki/$client.key} $* https://$host/healthz"
 }
-check "the platform health answers 200 with the per-zone client certificate" "[[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
-check "no client certificate: the connection is closed" "! curl_edge deploy.example.com '' -o /dev/null"
-check "a client certificate from another CA is refused (never 200)" "[[ \"\$(curl_edge deploy.example.com wrongclient -o /dev/null -w %{http_code} || true)\" != 200 ]]"
+check "the platform health answers 200 with the per-zone client certificate" "[[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+check "no client certificate: the connection is closed" "! curl_edge union.example.com '' -o /dev/null"
+check "a client certificate from another CA is refused (never 200)" "[[ \"\$(curl_edge union.example.com wrongclient -o /dev/null -w %{http_code} || true)\" != 200 ]]"
 check "an unknown host with a valid client certificate: closed" "! curl_edge tasks.example.com client -o /dev/null"
-check "from another network, the edge answers with the client certificate" "sh 'ip netns exec peer curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:10.99.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -o /dev/null -w %{http_code} https://deploy.example.com/healthz' | grep -q 200"
+check "from another network, the edge answers with the client certificate" "sh 'ip netns exec peer curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:10.99.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -o /dev/null -w %{http_code} https://union.example.com/healthz' | grep -q 200"
 check "port 80 stays closed with nginx running" "! reach 80"
 check "nginx workers run as the unprivileged edge user" "sh 'ps -o user= -C nginx | sort -u | grep -qx union-edge'"
-check "the nginx version is hidden" "! sh 'curl -sSi --max-time 8 --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz' | grep -qiE 'nginx/'"
+check "the nginx version is hidden" "! sh 'curl -sSi --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz' | grep -qiE 'nginx/'"
 check "installing again changes nothing" "edge origin.pem > $tmp/edge2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/edge2.txt"
-check "a refused replacement leaves the edge serving" "! edge origin-wrongname.pem > /dev/null 2>&1 && [[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+check "a refused replacement leaves the edge serving" "! edge origin-wrongname.pem > /dev/null 2>&1 && [[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
 
 # Certificate and client CA read from storage with the host identity (stubs stand in for the identity endpoint and the blob service).
 sh 'mkdir -p /tmp/blob/edge && cd /tmp/pki
@@ -214,13 +214,13 @@ podman exec -e UNION_PATCH=dry-run -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/
 if (( rc )); then tail -8 $tmp/edge3.txt >&2; fi
 check "a replacement certificate read from storage is installed and nginx restarted" "[[ $rc == 0 ]] && grep -q 'changed: /etc/union/tls/origin.crt' $tmp/edge3.txt && grep -q 'nginx restarted' $tmp/edge3.txt"
 check "the storage token never reaches an output" "! grep -q tok-secret-123 $tmp/edge3.txt"
-check "the edge still answers after the replacement" "[[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+check "the edge still answers after the replacement" "[[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
 # A blob that has not been uploaded yet (404) is not an error: converge succeeds and the installed certificate stays.
 sh 'mv /tmp/blob/edge /tmp/blob/edge.away' > /dev/null
 podman exec -e UNION_PATCH=dry-run -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge -e UNION_TEST_ALLOW_HTTP=1 -e UNION_TEST_IMDS_URL=http://127.0.0.1:8091/token $name bash /ops/bundle.sh > $tmp/edge4.txt 2>&1 && rc=0 || rc=$?
 if (( rc )); then tail -8 $tmp/edge4.txt >&2; fi
 check "an absent certificate blob (404) is not an error and changes nothing" "[[ $rc == 0 ]] && ! grep -q 'origin.crt' $tmp/edge4.txt && ! grep -q 'could not read' $tmp/edge4.txt"
-check "the edge still answers with the installed certificate" "[[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+check "the edge still answers with the installed certificate" "[[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
 sh 'mv /tmp/blob/edge.away /tmp/blob/edge' > /dev/null
 sh "systemctl stop lblobd limds" > /dev/null
 check "a plain http storage URL is refused" "! podman exec -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge $name bash /ops/bundle.sh > $tmp/e.txt 2>&1 && grep -q 'https' $tmp/e.txt"
@@ -254,14 +254,14 @@ print -- "$(<$tmp/sec.txt)"
 check "the helper socket is closed to ordinary users" "! sh 'runuser -u s1app -- socat -T2 - UNIX-CONNECT:/run/union/helper.sock < /dev/null'"
 check "the parser's user can connect and a malformed request is answered as a failure" "sh 'echo garbage | runuser -u union-deploy -- socat -T3 - UNIX-CONNECT:/run/union/helper.sock' | grep -q '\"failed\":true'"
 check "root can open the socket but is never served (the kernel's peer uid is checked)" "[[ -z \"\$(sh 'echo {} | socat -T3 - UNIX-CONNECT:/run/union/helper.sock')\" ]]"
-check "no health status yet: /healthz is a bare 503 through the edge" "[[ \"\$(sh 'rm -f /run/union/health; curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz')\" == 503 ]]"
+check "no health status yet: /healthz is a bare 503 through the edge" "[[ \"\$(sh 'rm -f /run/union/health; curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 503 ]]"
 sh 'systemctl start union-healthd.service' > /dev/null || true
-check "after healthd runs, /healthz is 200 through the edge" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz')\" == 200 ]]"
-check "a stale health status reads as unhealthy" "[[ \"\$(sh 'touch -d \"20 minutes ago\" /run/union/health; curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz')\" == 503 ]]"
+check "after healthd runs, /healthz is 200 through the edge" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 200 ]]"
+check "a stale health status reads as unhealthy" "[[ \"\$(sh 'touch -d \"20 minutes ago\" /run/union/health; curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 503 ]]"
 sh 'systemctl start union-healthd.service' > /dev/null || true
-check "the deploy API is not reachable without the client certificate" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 https://deploy.example.com/v1/deployments'"
-check "only /healthz and /v1/ are proxied; any other path on the deploy host is closed" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/other'"
-check "an oversized body is refused at the edge" "[[ \"\$(sh 'head -c 100000 /dev/zero | curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key --data-binary @- https://deploy.example.com/v1/deployments')\" == 413 ]]"
+check "the deploy API is not reachable without the client certificate" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 https://union.example.com/v1/deployments'"
+check "only /healthz and /v1/ are proxied; any other path on the deploy host is closed" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/other'"
+check "an oversized body is refused at the edge" "[[ \"\$(sh 'head -c 100000 /dev/zero | curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key --data-binary @- https://union.example.com/v1/deployments')\" == 413 ]]"
 check "converge with the deploy service again changes nothing" "bundle_dep > $tmp/dep2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/dep2.txt"
 api()  { sh "/tmp/e2e-api.sh ${(j: :)${(@qq)@}}" }
 body() { # body <version> [env json]
@@ -274,7 +274,7 @@ bodyB() { local env=${2:-'{}'}; print -r -- "{\"blob\":\"$oidB/app-$1-${sha[$1]}
 for t in none forged_audience forged_issuer forged_role forged_expired forged_user forged_none forged_hs256 forged_key forged_kid; do
   check "forged token '$t' is refused with an empty 401" "[[ \"\$(api call $t POST /v1/deployments '$(body v1)')\" == '401 ' ]]"
 done
-check "a garbage bearer value is refused" "[[ \"\$(sh \"curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -H 'Authorization: Bearer x.y.z' -d '{}' https://deploy.example.com/v1/deployments\")\" == 401 ]]"
+check "a garbage bearer value is refused" "[[ \"\$(sh \"curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -H 'Authorization: Bearer x.y.z' -d '{}' https://union.example.com/v1/deployments\")\" == 401 ]]"
 check "the forgeries created no user, no unit and no edge block" "! sh 'getent passwd e2eapp; test -e /etc/union/edge.d/e2eapp.conf'"
 check "a blob under another namespace's prefix is a 400" "[[ \"\$(api call a POST /v1/deployments '$(bodyB v1)')\" == '400 ' ]]"
 check "a body with a bad sha256 is a 400" "[[ \"\$(api call a POST /v1/deployments '{\"blob\":\"$oidA/app-v1-${sha[v1]}.tar.gz\",\"sha256\":\"zz\"}')\" == '400 ' ]]"
@@ -384,7 +384,7 @@ check "the reconcile pass is audited per step" "sh 'grep -q \"audit=1 event=reco
 check "converge recorded that its verification passed" "[[ \"\$(sh 'cut -d\" \" -f2 /var/lib/union/converge-verify')\" == ok ]]"
 sh 'systemctl start union-healthd.service' > /dev/null || true
 check "healthd reports the failure burst the forged tokens caused" "sh 'journalctl -u union-healthd --no-pager | grep -q \"deploy failures\"'"
-check "a failure burst is a signal, not an outage: /healthz stays 200" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz')\" == 200 ]]"
+check "a failure burst is a signal, not an outage: /healthz stays 200" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 200 ]]"
 check "no token and no storage credential in the harness log" "! sh 'for f in /var/lib/e2e/tok/a /var/lib/e2e/tok/b /var/lib/e2e/tok/forged_*; do grep -qF \"\$(cat \$f)\" /tmp/e2ed.log && exit 0; done; grep -q stub-storage-token /tmp/e2ed.log'"
 check "the harness log recorded the auth refusals by reason" "sh 'grep -q \"event=auth-refused\" /tmp/e2ed.log'"
 sh 'systemctl stop e2estub' > /dev/null || true

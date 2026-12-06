@@ -2,7 +2,7 @@
 
 The owner's one-time steps, in order, for a first bring-up or a full rebuild. `DESIGN.md` says what exists and why; this file says what to do and in which order. It holds no real values: every name, id, address and domain below is a placeholder, and the real ones live outside the repository (section 0). Nothing here is run by CI.
 
-Placeholders: `<name>` is the codename (`NAMING.md`), `<rg>` the resource group, `<account>` the platform storage account, `<vm>` the VM, `<domain>` the public domain, `<deploy host>` the host name of the deploy endpoint, `<owner>/<repo>` this repository.
+Placeholders: `<name>` is the codename (`NAMING.md`), `<rg>` the resource group, `<account>` the platform storage account, `<vm>` the VM, `<domain>` the public domain, `<deploy host>` the host name of the deploy endpoint (`union.<domain>`), `<owner>/<repo>` this repository.
 
 ## 0. Where private values live
 
