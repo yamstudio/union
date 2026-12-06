@@ -15,7 +15,7 @@ As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of 
 
 **Next** (ask before designing anything with real tradeoffs):
 1. The remaining work in `docs/DESIGN.md` section 15 (W9) and the open spikes in section 16 (S2 to S8, S10).
-2. D6 (how an app gets its sign-in assertion) is still open.
+2. D6 is decided (PKCE public client); the rest of S5 is open.
 3. The owner's one-time steps once real infrastructure is wanted: apply the layers, sign the origin CSR at the CDN, set the per-zone client certificate. Nothing may be applied unasked.
 
 ## Working preferences (from the owner)
