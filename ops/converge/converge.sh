@@ -323,6 +323,23 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 SSH
   fi
+  # Nothing listens on the network but 443: no sshd (the serial console and run-command are the ways in) and no multicast name
+  # resolution (LLMNR and mDNS listen on every interface). The firewall drops both already; this removes the listeners.
+  install -d -m 0755 -o root -g root /etc/systemd/resolved.conf.d
+  wrote=0
+  write_file /etc/systemd/resolved.conf.d/50-union.conf 0644 root:root <<'RES'
+# managed by union converge
+[Resolve]
+LLMNR=no
+MulticastDNS=no
+RES
+  if ((wrote)) && systemctl is-active --quiet systemd-resolved; then systemctl restart systemd-resolved; fi
+  for u in ssh.service ssh.socket sshd.service; do
+    if systemctl cat "$u" >/dev/null 2>&1 && { systemctl is-active --quiet "$u" || systemctl is-enabled --quiet "$u"; }; then
+      systemctl disable --now "$u" >/dev/null 2>&1 || true
+      changed "$u disabled (no inbound ssh)"
+    fi
+  done
   # --- edge: origin key and CSR, certificate and client CA from the owner, nginx --------------------------------------------------
   install -d -m 0700 -o root -g root "$tls"
   install -d -m 0755 -o root -g root /etc/union/edge.d
@@ -566,8 +583,9 @@ expect "only 443 is open" bash -c '! nft list chain inet union input | grep -E "
 expect "inbound tcp is 443 only" bash -c '[[ $(nft list chain inet union input | grep -c "tcp dport") == 1 ]]' 
 expect "metadata and link-local denied to app uids" grep -q '169.254.0.0/16' <<<"$rules"
 expect "pg_hba has only the generic peer rules" bash -c '[[ $(grep -vcE "^\s*(#|\$)" "$1") == 2 ]] && ! grep -qE "^host" "$1"' _ "$hba"
-# Loopback listeners (the deploy parser) are local to the host and unreachable for app uids; anything else besides 443 is a failure.
-expect "no non-loopback TCP listener besides 443 (listening: ${listeners//$'\n'/ })" bash -c '! grep -vE "^(127\.0\.0\.1|\[::1\]):|:443\$" <<<"$1" | grep -q .' _ "$listeners"
+# Loopback listeners (the deploy parser, the resolver stub, which ss prints with an interface suffix such as 127.0.0.53%lo) are local to
+# the host and unreachable for app uids; anything else besides 443 is a failure.
+expect "no non-loopback TCP listener besides 443 (listening: ${listeners//$'\n'/ })" bash -c '! grep -vE "^(127(\.[0-9]{1,3}){3}|\[::1\])(%[A-Za-z0-9_.-]+)?:|:443\$" <<<"$1" | grep -q .' _ "$listeners"
 expect "wire server limited to DNS for app uids" grep -qE "ip daddr $WIRE_SERVER counter packets [0-9]+ bytes [0-9]+ drop" <<<"$rules"
 if [[ -s $tls/origin.crt ]]; then
   end=$(openssl x509 -in "$tls/origin.crt" -noout -enddate | cut -d= -f2)

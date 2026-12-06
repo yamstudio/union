@@ -83,6 +83,14 @@ check "first run installed packages, firewall, postgres config, update policy" \
   "grep -q 'changed: packages' $tmp/run1.txt && grep -q 'nftables table union loaded' $tmp/run1.txt && grep -q 'union.conf' $tmp/run1.txt && grep -q 52union-unattended $tmp/run1.txt"
 check "second run changes nothing" "bundle > $tmp/run2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/run2.txt"
 check "verify passes" "bundle verify > $tmp/verify.txt 2>&1 && ! grep -q FAIL $tmp/verify.txt && grep -q 'only 443 is open' $tmp/verify.txt"
+check "sshd is disabled and not listening (the image ships it, as the cloud image does)" "! sh 'systemctl is-active --quiet ssh; ss -ltnH | grep -q :22' && grep -q 'ssh.* disabled' $tmp/run1.txt"
+check "the resolver drop-in turns off LLMNR and mDNS" "sh 'grep -q LLMNR=no /etc/systemd/resolved.conf.d/50-union.conf && grep -q MulticastDNS=no /etc/systemd/resolved.conf.d/50-union.conf'"
+# The listener check: a loopback listener with an interface suffix (what the resolver stub looks like) passes, a wildcard one fails.
+sh 'systemd-run -q --unit=lstub socat TCP-LISTEN:5300,bind=127.0.0.53,interface=lo,fork,reuseaddr EXEC:true; sleep 1' > /dev/null
+check "a loopback listener with an interface suffix is not a failure" "sh 'ss -ltnH | grep -q 127.0.0.53%lo:5300' && bundle verify > $tmp/vloop.txt 2>&1 && ! grep -q FAIL $tmp/vloop.txt"
+sh 'systemctl stop lstub; systemd-run -q --unit=lwild socat TCP-LISTEN:5301,reuseaddr,fork EXEC:true; sleep 1' > /dev/null
+check "a wildcard listener fails verify" "! bundle verify > $tmp/vwild.txt 2>&1 && grep -q 'FAIL: no non-loopback TCP listener' $tmp/vwild.txt"
+sh 'systemctl stop lwild' > /dev/null
 check "print-edge-config prints the edge: closes unknown hosts, requires the client certificate" "bundle print-edge-config | grep -q 'return 444' && bundle print-edge-config | grep -q ssl_verify_client"
 
 # Refusals.
