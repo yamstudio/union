@@ -31,13 +31,13 @@ As of 2026-12-05: **problem-first; no solution is chosen.** Documented: the prob
 - `docs/DESIGN.md`: the platform and per-app design (decisions, risks, spikes). `docs/PG-PORT.md`: the brief for porting tenant apps to Postgres.
 - `scripts/check-no-data.zsh` (the data guard), `scripts/setup-hooks.zsh`, `scripts/test.zsh`; `.githooks/pre-commit`; `tests/*.test.zsh`.
 - `.github/workflows/ci.yml` (job `guard`), `.github/dependabot.yml`.
-- No infra or platform code yet.
+- `ops/converge/`: `converge.sh` (bash, runs on the VM), `build-bundle.zsh`, `test-container.zsh` (needs rootless Podman, not in `scripts/test.zsh`), `Containerfile.test`, `Containerfile.child`.
 
 ## Environments
 - Dev: WSL2, zsh, Podman. No Azure resources exist for this project yet.
 
 ## Commands
-- `scripts/setup-hooks.zsh` (once per clone) enables the data guard as a pre-commit hook. `scripts/check-no-data.zsh -a` scans every tracked file. `scripts/test.zsh` runs the shell tests. `zsh -n <file>` checks syntax.
+- `scripts/setup-hooks.zsh` (once per clone) enables the data guard as a pre-commit hook. `scripts/check-no-data.zsh -a` scans every tracked file. `scripts/test.zsh` runs the shell tests. `ops/converge/test-container.zsh` runs the converge container test (a few minutes). `zsh -n <file>` checks syntax.
 - Real private terms (names, domains, codenames) go in `~/.config/union/private-terms` (one per line, mode 600, never committed); the guard also blocks them. CI has no such file, so run the guard locally before pushing.
 - Before pushing, re-read your diff for the safety rules above.
 
