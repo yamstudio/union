@@ -1,0 +1,12 @@
+# Terraform: state, plans, real values and backend settings never enter the repo (they live outside the working tree, mode 600, or in
+# GitHub environment secrets). Only the *.example files are tracked.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+*.tfvars
+*.tfvars.json
+backend.hcl
+*.auto.tfvars
+!*.example

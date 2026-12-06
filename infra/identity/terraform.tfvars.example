@@ -1,0 +1,5 @@
+# Copy to terraform.tfvars (gitignored). Values come from the platform layer's outputs.
+subscription_id     = "<subscription id>"
+host_principal_id   = "<platform output host_principal_id>"
+images_container_id = "<platform output images_container_id>"
+edge_container_id   = "<platform output edge_container_id>"

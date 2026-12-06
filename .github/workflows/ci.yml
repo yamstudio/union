@@ -53,3 +53,17 @@ jobs:
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)"
       - run: go test -race -count=1 ./...
+
+  # Terraform layers, offline only: format and validate (no backend, no credentials, no plan). Not yet a required check.
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        layer: [identity, platform]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - name: fmt and validate
+        run: |
+          docker run --rm --entrypoint sh -v "$PWD/infra/${{ matrix.layer }}:/w" -w /w docker.io/hashicorp/terraform:1.17 -c \
+            'terraform fmt -check -recursive . && terraform init -backend=false -input=false >/dev/null && terraform validate'
