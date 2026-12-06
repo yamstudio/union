@@ -219,55 +219,6 @@ resource "azurerm_storage_management_policy" "images" {
   }
 }
 
-# ---- restore points ----------------------------------------------------------------------------------------------------------
-# Scheduled incremental snapshots of the data disk, managed by Azure outside the VM: no snapshot credential on the host. They are
-# crash-consistent restore points, not backups (same region, same subscription). Full backup is deferred (D3).
-
-resource "azurerm_data_protection_backup_vault" "main" {
-  name                = "${var.name}vault"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-  datastore_type      = "VaultStore"
-  redundancy          = "LocallyRedundant"
-
-  identity {
-    type = "SystemAssigned"
-  }
-}
-
-resource "azurerm_role_assignment" "vault_snapshot_contributor" {
-  scope                = azurerm_resource_group.main.id
-  role_definition_name = "Disk Snapshot Contributor"
-  principal_id         = azurerm_data_protection_backup_vault.main.identity[0].principal_id
-}
-
-resource "azurerm_role_assignment" "vault_disk_reader" {
-  scope                = azurerm_managed_disk.data.id
-  role_definition_name = "Disk Backup Reader"
-  principal_id         = azurerm_data_protection_backup_vault.main.identity[0].principal_id
-}
-
-resource "azurerm_data_protection_backup_policy_disk" "data" {
-  name                            = "${var.name}datasnapshots"
-  vault_id                        = azurerm_data_protection_backup_vault.main.id
-  backup_repeating_time_intervals = [var.snapshot_schedule]
-  default_retention_duration      = var.snapshot_retention
-}
-
-resource "azurerm_data_protection_backup_instance_disk" "data" {
-  name                         = "${var.name}data"
-  location                     = azurerm_resource_group.main.location
-  vault_id                     = azurerm_data_protection_backup_vault.main.id
-  disk_id                      = azurerm_managed_disk.data.id
-  snapshot_resource_group_name = azurerm_resource_group.main.name
-  backup_policy_id             = azurerm_data_protection_backup_policy_disk.data.id
-
-  depends_on = [
-    azurerm_role_assignment.vault_snapshot_contributor,
-    azurerm_role_assignment.vault_disk_reader,
-  ]
-}
-
 # ---- delete locks ------------------------------------------------------------------------------------------------------------
 # Deleting any of these is a deliberate owner step: remove the lock first.
 

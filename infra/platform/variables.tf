@@ -88,15 +88,3 @@ variable "image_retention_days" {
   type        = number
   default     = 30
 }
-
-variable "snapshot_schedule" {
-  description = "ISO 8601 repeating interval for the data disk's incremental snapshots."
-  type        = string
-  default     = "R/2026-01-01T03:00:00+00:00/P1D"
-}
-
-variable "snapshot_retention" {
-  description = "How long a snapshot is kept (ISO 8601 duration). Snapshots are restore points, not backups."
-  type        = string
-  default     = "P14D"
-}
