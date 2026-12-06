@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"union.invalid/deploy/internal/audit"
-	"union.invalid/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/audit"
+	"yamstudio.unicorn/deploy/internal/jobs"
 )
 
 func TestOldImagesArePrunedKeepingCurrentAndPrevious(t *testing.T) {

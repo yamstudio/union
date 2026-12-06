@@ -4,9 +4,8 @@ variable "subscription_id" {
 }
 
 variable "api_name" {
-  description = "Name part of the union API's identifier URI (api://<name>) and its display name."
+  description = "The deployment's codename: the name part of the API's identifier URI (api://<name>, the audience of every deploy token) and its display name. Supplied in the gitignored tfvars."
   type        = string
-  default     = "union-deploy-api"
 
   validation {
     condition     = can(regex("^[A-Za-z0-9._-]{1,64}$", var.api_name))

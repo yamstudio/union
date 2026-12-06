@@ -10,8 +10,8 @@ import (
 	"path/filepath"
 	"regexp"
 
-	"union.invalid/deploy/internal/descriptor"
-	"union.invalid/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/descriptor"
+	"yamstudio.unicorn/deploy/internal/request"
 )
 
 var (

@@ -217,10 +217,10 @@ check "a plain http storage URL is refused" "! podman exec -e UNION_EDGE_BLOB_UR
 # in a test-only drop-in) and the instance identity (loopback). Sub-id ranges are small and inside this container's user namespace.
 tenant=00000000-0000-0000-0000-000000000000
 audid=00000000-0000-0000-0000-0000000000aa
-sh 'mkdir -p /var/lib/e2e; systemd-run -q --unit=e2estub /ops/bin/e2estub -blobdir /ops/blobs -out /var/lib/e2e -tenant '$tenant' -aud-uri api://union-example -oid-a '$oidA' -oid-b '$oidB > /dev/null
+sh 'mkdir -p /var/lib/e2e; systemd-run -q --unit=e2estub /ops/bin/e2estub -blobdir /ops/blobs -out /var/lib/e2e -tenant '$tenant' -aud-uri api://unicorn -oid-a '$oidA' -oid-b '$oidB > /dev/null
 for i in {1..30}; do if sh 'test -e /var/lib/e2e/tok/ready'; then break; fi; sleep 1; done
 sh 'cp /ops/e2e-api.sh /tmp/e2e-api.sh; chmod 755 /tmp/e2e-api.sh'
-depenv=(-e UNION_DEPLOY_TENANT=$tenant -e UNION_DEPLOY_AUDIENCE_URI=api://union-example -e UNION_DEPLOY_AUDIENCE_ID=$audid
+depenv=(-e UNION_DEPLOY_TENANT=$tenant -e UNION_DEPLOY_AUDIENCE_URI=api://unicorn -e UNION_DEPLOY_AUDIENCE_ID=$audid
         -e UNION_IMAGES_URL=https://127.0.0.1:8481/images -e UNION_LOGIN_URL=https://127.0.0.1:8481 -e UNION_IDENTITY_ENDPOINT=http://127.0.0.1:8482/imds
         -e UNION_DEPLOY_BIN_DIR=/ops/bin -e UNION_DEPLOY_SHA256_API=$binsha[union-deploy-api] -e UNION_DEPLOY_SHA256_HELPER=$binsha[union-deploy-helper]
         -e UNION_DEPLOY_SHA256_HEALTHD=$binsha[union-healthd] -e UNION_PATCH=dry-run)

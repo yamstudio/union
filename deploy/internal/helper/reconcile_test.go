@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"union.invalid/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/jobs"
 )
 
 func deployTwice(t *testing.T, r *rig, ns, label, db string) (cur, prev string) {

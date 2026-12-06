@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"union.invalid/deploy/internal/descriptor"
+	"yamstudio.unicorn/deploy/internal/descriptor"
 )
 
 // fakeExec records every command and simulates the few that change files this package reads back (groupadd, useradd, usermod,

@@ -1,5 +1,6 @@
 # Copy to terraform.tfvars (gitignored).
 subscription_id  = "<subscription id>"
+name             = "<codename of the deployment>"
 location         = "<region>"
 admin_public_key = "<ssh public key>"
 # The CDN's published IPv4 ranges (fetch them from the CDN's documentation when applying).

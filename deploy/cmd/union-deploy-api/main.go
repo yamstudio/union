@@ -13,13 +13,13 @@ import (
 	"syscall"
 	"time"
 
-	"union.invalid/deploy/internal/api"
-	"union.invalid/deploy/internal/config"
-	"union.invalid/deploy/internal/health"
-	"union.invalid/deploy/internal/ipc"
-	"union.invalid/deploy/internal/jobs"
-	"union.invalid/deploy/internal/ratelimit"
-	"union.invalid/deploy/internal/token"
+	"yamstudio.unicorn/deploy/internal/api"
+	"yamstudio.unicorn/deploy/internal/config"
+	"yamstudio.unicorn/deploy/internal/health"
+	"yamstudio.unicorn/deploy/internal/ipc"
+	"yamstudio.unicorn/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/ratelimit"
+	"yamstudio.unicorn/deploy/internal/token"
 )
 
 func main() {

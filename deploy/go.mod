@@ -1,4 +1,4 @@
-module union.invalid/deploy
+module yamstudio.unicorn/deploy
 
 go 1.25
 

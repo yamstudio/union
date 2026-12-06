@@ -18,11 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"union.invalid/deploy/internal/blob"
-	"union.invalid/deploy/internal/descriptor"
-	"union.invalid/deploy/internal/jobs"
-	"union.invalid/deploy/internal/request"
-	"union.invalid/deploy/internal/state"
+	"yamstudio.unicorn/deploy/internal/blob"
+	"yamstudio.unicorn/deploy/internal/descriptor"
+	"yamstudio.unicorn/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/state"
 )
 
 const (
