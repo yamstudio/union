@@ -96,9 +96,10 @@ main() {
       bad+=( "$f: contains an e-mail address" )
     fi
 
-    # IPv4 addresses, except unspecified, loopback, private, link-local metadata and documentation ranges.
+    # IPv4 addresses, except unspecified, loopback, the reserved private, shared (CGNAT) and link-local ranges, Azure's public wire-server
+    # address, and documentation ranges.
     if print -r -- $text | grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' \
-        | grep -qvE '^(0\.0\.0\.0|127\.|10\.|192\.168\.|169\.254\.169\.254|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)'; then
+        | grep -qvE '^(0\.0\.0\.0|127\.|10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.|168\.63\.129\.16$|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)'; then
       bad+=( "$f: contains an IP address" )
     fi
 
