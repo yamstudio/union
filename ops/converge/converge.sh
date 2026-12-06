@@ -479,6 +479,8 @@ ${imds_ep:+identity-endpoint=$imds_ep}
 CONF
     # The helper is root, and its child processes (rootless podman) need the setuid newuidmap and newgidmap, so NoNewPrivileges stays
     # off and the sandbox is the part that does not interfere: a read-only /usr and /boot, private /tmp, no kernel modules or clock.
+    # Nothing here may hide part of /proc (ProtectKernelLogs and the like): the migration container is a child of this unit and the
+    # kernel refuses its proc mount.
     # /etc stays writable (ProtectSystem=yes, not strict with a read-write bind): the shadow tools lock files there with hard links,
     # which a separate bind mount breaks.
     write_file /etc/systemd/system/union-deploy-helper.service 0644 root:root <<'UNIT'
@@ -494,7 +496,6 @@ RestartSec=2
 ProtectSystem=yes
 PrivateTmp=yes
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
 ProtectClock=yes
 RestrictRealtime=yes
 LockPersonality=yes

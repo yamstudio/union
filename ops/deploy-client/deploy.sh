@@ -100,6 +100,7 @@ cmd_deploy() {
   sha=$(sha256sum "$archive" | cut -d' ' -f1)
   atok=$(entra_token "$UNION_API_AUDIENCE/.default"); echo "::add-mask::$atok"
   oid=$(jwt_payload "$atok" | jq -er .oid) || die "the API token carries no oid"
+  echo "::add-mask::$oid" # an identifier of the tenant: it must not show in a public repository's log
   name=$(blob_name "$oid" "${UNION_TAG:-${GITHUB_SHA:-manual}}" "$sha")
   stok=$(entra_token "https://storage.azure.com/.default"); echo "::add-mask::$stok"
   url="${UNION_IMAGES_URL%/}/$name"
@@ -107,7 +108,7 @@ cmd_deploy() {
   code=$(curl -sS --max-time 1800 -o "$work/put" -w '%{http_code}' -X PUT -H "Authorization: Bearer $stok" -H 'x-ms-version: 2023-11-03' \
     -H 'x-ms-blob-type: BlockBlob' -H 'Content-Type: application/gzip' --data-binary "@$archive" "$url") || code=000
   [[ $code == 201 ]] || die "upload refused (HTTP $code)"
-  echo "uploaded $name"
+  echo "uploaded archive $sha"
   body=$(jq -cn --arg blob "$name" --arg sha "$sha" --argjson env "${UNION_ENV:-{\}}" '{blob:$blob, sha256:$sha, env:$env}')
   out=$(api "$atok" POST /v1/deployments "$body")
   code=${out%%$'\n'*}
