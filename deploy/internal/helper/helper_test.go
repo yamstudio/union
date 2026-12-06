@@ -1,0 +1,388 @@
+package helper
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"union.invalid/deploy/internal/blob"
+	"union.invalid/deploy/internal/descriptor"
+	"union.invalid/deploy/internal/jobs"
+	"union.invalid/deploy/internal/request"
+	"union.invalid/deploy/internal/state"
+)
+
+const (
+	nsA = "12345678-1234-1234-1234-1234567890ab"
+	nsB = "abcdefab-1234-1234-1234-1234567890ab"
+)
+
+const cfgName = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json"
+
+func makeImage(t *testing.T, labels map[string]string, tag string) []byte {
+	t.Helper()
+	cfg, _ := json.Marshal(map[string]any{"config": map[string]any{"Labels": labels}, "tag": tag})
+	man, _ := json.Marshal([]map[string]any{{"Config": cfgName}})
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range []struct {
+		n string
+		b []byte
+	}{{cfgName, cfg}, {"manifest.json", man}} {
+		tw.WriteHeader(&tar.Header{Name: e.n, Size: int64(len(e.b)), Mode: 0o644, Typeflag: tar.TypeReg})
+		tw.Write(e.b)
+	}
+	tw.Close()
+	gz.Close()
+	return buf.Bytes()
+}
+
+func labels(label, db string) map[string]string {
+	m := map[string]string{"union.label": label, "union.database": db}
+	if db == "postgres" {
+		m["union.migrate"] = "/app/migrate"
+	}
+	return m
+}
+
+type fakeSys struct {
+	mu    sync.Mutex
+	calls []string
+	fail  map[string]error // by call name, or "Start:<image>" / "Probe:<image>"
+	cur   string           // image most recently started
+	live  int32
+	peak  int32
+	slow  time.Duration
+}
+
+func (f *fakeSys) rec(name string) { f.mu.Lock(); f.calls = append(f.calls, name); f.mu.Unlock() }
+func (f *fakeSys) err(keys ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, k := range keys {
+		if e := f.fail[k]; e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func (f *fakeSys) EnsureUser(_ context.Context, l string) error {
+	f.rec("EnsureUser:" + l)
+	return f.err("EnsureUser")
+}
+func (f *fakeSys) EnsureDatabase(_ context.Context, l string) error {
+	f.rec("EnsureDatabase:" + l)
+	return f.err("EnsureDatabase")
+}
+func (f *fakeSys) Dump(_ context.Context, l string) error { f.rec("Dump"); return f.err("Dump") }
+func (f *fakeSys) Load(_ context.Context, l, a string) (string, error) {
+	f.rec("Load")
+	b := sha256.Sum256([]byte(filepath.Base(a)))
+	return "img-" + hex.EncodeToString(b[:3]), f.err("Load")
+}
+func (f *fakeSys) Migrate(_ context.Context, l, img string, d descriptor.Descriptor, env map[string]string) error {
+	f.rec("Migrate:" + img)
+	return f.err("Migrate")
+}
+func (f *fakeSys) Start(_ context.Context, l, img string, d descriptor.Descriptor, env map[string]string) error {
+	n := atomic.AddInt32(&f.live, 1)
+	for {
+		p := atomic.LoadInt32(&f.peak)
+		if n <= p || atomic.CompareAndSwapInt32(&f.peak, p, n) {
+			break
+		}
+	}
+	defer atomic.AddInt32(&f.live, -1)
+	time.Sleep(f.slow)
+	f.rec("Start:" + img + ":" + env["APP_V"])
+	f.mu.Lock()
+	f.cur = img
+	f.mu.Unlock()
+	return f.err("Start", "Start:"+img)
+}
+func (f *fakeSys) Probe(_ context.Context, l string, d descriptor.Descriptor) error {
+	f.mu.Lock()
+	cur := f.cur
+	f.mu.Unlock()
+	f.rec("Probe:" + cur)
+	return f.err("Probe", "Probe:"+cur)
+}
+func (f *fakeSys) Stop(_ context.Context, l string) error { f.rec("Stop"); return nil }
+func (f *fakeSys) WriteEdge(_ context.Context, l string, d descriptor.Descriptor) error {
+	f.rec("WriteEdge:" + l)
+	return f.err("WriteEdge")
+}
+func (f *fakeSys) names() string { f.mu.Lock(); defer f.mu.Unlock(); return strings.Join(f.calls, " ") }
+func (f *fakeSys) reset()        { f.mu.Lock(); f.calls = nil; f.mu.Unlock() }
+
+type rig struct {
+	h      *Helper
+	sys    *fakeSys
+	blobs  map[string][]byte
+	srv    *httptest.Server
+	prog   []jobs.State
+	progMu sync.Mutex
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	r := &rig{sys: &fakeSys{fail: map[string]error{}}, blobs: map[string][]byte{}}
+	r.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if b, ok := r.blobs[strings.TrimPrefix(q.URL.Path, "/")]; ok {
+			w.Write(b)
+			return
+		}
+		http.NotFound(w, q)
+	}))
+	t.Cleanup(r.srv.Close)
+	st, err := state.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.h = &Helper{
+		Sys:   r.sys,
+		State: st,
+		Cfg: Config{
+			Blob:         &blob.Client{Base: r.srv.URL, Token: func(context.Context) (string, error) { return "t", nil }, MaxBytes: 1 << 20, AllowHTTP: true},
+			WorkDir:      t.TempDir(),
+			MaxMemoryMiB: 256,
+			Scan:         descriptor.DefaultLimits,
+		},
+	}
+	return r
+}
+
+// put stores an image as a blob and returns the job for deploying it as ns.
+func (r *rig) put(t *testing.T, ns string, lbl map[string]string, tag, appv string) jobs.Job {
+	t.Helper()
+	img := makeImage(t, lbl, tag)
+	sum := sha256.Sum256(img)
+	hexSum := hex.EncodeToString(sum[:])
+	name := ns + "/" + tag + "-" + hexSum + ".tar.gz"
+	r.blobs[name] = img
+	return jobs.Job{ID: tag, NS: ns, Request: request.Deployment{Blob: name, SHA256: hexSum, Env: map[string]string{"APP_V": appv}}}
+}
+
+func (r *rig) run(j jobs.Job) (error, []jobs.State) {
+	var seen []jobs.State
+	var mu sync.Mutex
+	err := r.h.Run(context.Background(), j, func(s jobs.State, _ string) { mu.Lock(); seen = append(seen, s); mu.Unlock() })
+	return err, seen
+}
+
+func last(s []jobs.State) jobs.State {
+	if len(s) == 0 {
+		return ""
+	}
+	return s[len(s)-1]
+}
+
+func TestFirstDeployOrderAndRecord(t *testing.T) {
+	r := newRig(t)
+	j := r.put(t, nsA, labels("tasks", "postgres"), "v1", "1")
+	err, seen := r.run(j)
+	if err != nil || last(seen) != jobs.Healthy {
+		t.Fatalf("%v %v", err, seen)
+	}
+	got := r.sys.names()
+	img := r.sys.cur
+	want := "EnsureUser:tasks EnsureDatabase:tasks Load Dump Migrate:" + img + " Start:" + img + ":1 Probe:" + img + " WriteEdge:tasks"
+	if got != want {
+		t.Fatalf("\n got %s\nwant %s", got, want)
+	}
+	rec, ok, _ := r.h.State.Load(nsA)
+	if !ok || rec.Current != img || rec.Previous != "" || rec.Label != "tasks" {
+		t.Fatalf("%+v", rec)
+	}
+	if _, err := r.h.State.Labels(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNothingHappensBeforeTheImageIsProvenValid(t *testing.T) {
+	r := newRig(t)
+	good := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
+	badHash := good
+	badHash.Request.SHA256 = strings.Repeat("0", 64)
+	other := r.put(t, nsB, labels("budget", "none"), "v1", "1")
+	other.NS = nsA // blob under another namespace's prefix
+	cases := map[string]jobs.Job{
+		"hash mismatch":          badHash,
+		"another namespace blob": other,
+		"unknown descriptor key": r.put(t, nsA, map[string]string{"union.label": "tasks", "union.database": "none", "union.privileged": "1"}, "v2", "1"),
+		"reserved label":         r.put(t, nsA, labels("deploy", "none"), "v3", "1"),
+		"bad database":           r.put(t, nsA, labels("tasks", "mysql"), "v4", "1"),
+		"missing blob":           {ID: "x", NS: nsA, Request: request.Deployment{Blob: nsA + "/gone-" + strings.Repeat("a", 64) + ".tar.gz", SHA256: strings.Repeat("a", 64)}},
+	}
+	for name, j := range cases {
+		err, seen := r.run(j)
+		if err == nil || last(seen) == jobs.Healthy {
+			t.Errorf("%s: accepted (%v)", name, err)
+		}
+		if c := r.sys.names(); c != "" {
+			t.Errorf("%s: the system was touched: %s", name, c)
+		}
+	}
+	if labels, _ := r.h.State.Labels(); len(labels) != 0 {
+		t.Errorf("a label was bound by a refused job: %v", labels)
+	}
+}
+
+func TestLabelTakenByAnotherNamespace(t *testing.T) {
+	r := newRig(t)
+	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil {
+		t.Fatal(err)
+	}
+	r.sys.reset()
+	err, _ := r.run(r.put(t, nsB, labels("tasks", "none"), "v1", "1"))
+	if !errors.Is(err, state.ErrTaken) || r.sys.names() != "" {
+		t.Fatalf("%v / %s", err, r.sys.names())
+	}
+	// and a namespace cannot switch to a second label
+	err, _ = r.run(r.put(t, nsA, labels("other", "none"), "v2", "1"))
+	if !errors.Is(err, state.ErrChanged) || r.sys.names() != "" {
+		t.Fatalf("%v / %s", err, r.sys.names())
+	}
+}
+
+func TestNoDatabaseNoDump(t *testing.T) {
+	r := newRig(t)
+	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if s := r.sys.names(); strings.Contains(s, "EnsureDatabase") || strings.Contains(s, "Dump") || strings.Contains(s, "Migrate") {
+		t.Fatal(s)
+	}
+}
+
+func TestSecondDeployKeepsPreviousAndFailureRestoresIt(t *testing.T) {
+	r := newRig(t)
+	if err, _ := r.run(r.put(t, nsA, labels("tasks", "postgres"), "v1", "1")); err != nil {
+		t.Fatal(err)
+	}
+	old := r.sys.cur
+	j2 := r.put(t, nsA, labels("tasks", "postgres"), "v2", "2")
+	if err, seen := r.run(j2); err != nil || last(seen) != jobs.Healthy {
+		t.Fatalf("%v %v", err, seen)
+	}
+	rec, _, _ := r.h.State.Load(nsA)
+	if rec.Previous != old || rec.PrevEnv["APP_V"] != "1" || rec.Env["APP_V"] != "2" {
+		t.Fatalf("%+v", rec)
+	}
+	newImg := rec.Current
+
+	// A third deploy whose health check fails: the second version comes back with its own env, and the record is unchanged.
+	j3 := r.put(t, nsA, labels("tasks", "postgres"), "v3", "3")
+	r.sys.fail["Probe:img-"+hex.EncodeToString(func() []byte { b := sha256.Sum256([]byte("blob-" + j3.Request.SHA256 + ".tar.gz")); return b[:3] }())] = errors.New("unhealthy")
+	r.sys.reset()
+	err, seen := r.run(j3)
+	if err != nil || last(seen) != jobs.RolledBack {
+		t.Fatalf("%v %v", err, seen)
+	}
+	if !strings.Contains(r.sys.names(), "Start:"+newImg+":2") {
+		t.Fatalf("previous not restarted with its env: %s", r.sys.names())
+	}
+	after, _, _ := r.h.State.Load(nsA)
+	if after.Current != newImg || after.Env["APP_V"] != "2" {
+		t.Fatalf("record changed by a failed deploy: %+v", after)
+	}
+}
+
+func TestFirstDeployFailureStopsAndKeepsNoRecordImage(t *testing.T) {
+	r := newRig(t)
+	r.sys.fail["Probe"] = errors.New("unhealthy")
+	err, seen := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1"))
+	if err == nil || last(seen) == jobs.RolledBack || !strings.Contains(r.sys.names(), "Stop") {
+		t.Fatalf("%v %v %s", err, seen, r.sys.names())
+	}
+	if strings.Contains(r.sys.names(), "WriteEdge") {
+		t.Fatal("the edge was pointed at an unhealthy app")
+	}
+	if rec, _, _ := r.h.State.Load(nsA); rec.Current != "" {
+		t.Fatalf("%+v", rec)
+	}
+}
+
+func TestMigrationFailureNeverStartsTheNewImage(t *testing.T) {
+	r := newRig(t)
+	if err, _ := r.run(r.put(t, nsA, labels("tasks", "postgres"), "v1", "1")); err != nil {
+		t.Fatal(err)
+	}
+	r.sys.reset()
+	r.sys.fail["Migrate"] = errors.New("boom")
+	err, _ := r.run(r.put(t, nsA, labels("tasks", "postgres"), "v2", "2"))
+	if err == nil || strings.Contains(r.sys.names(), "Start") || strings.Contains(r.sys.names(), "Stop") {
+		t.Fatalf("%v %s", err, r.sys.names())
+	}
+}
+
+func TestRollbackVerb(t *testing.T) {
+	r := newRig(t)
+	rb := jobs.Job{ID: "r", NS: nsA, Rollback: true}
+	if err, _ := r.run(rb); err == nil {
+		t.Fatal("rollback with no history accepted")
+	}
+	r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1"))
+	first := r.sys.cur
+	r.run(r.put(t, nsA, labels("tasks", "none"), "v2", "2"))
+	second := r.sys.cur
+	r.sys.reset()
+	err, seen := r.run(rb)
+	if err != nil || last(seen) != jobs.Healthy {
+		t.Fatalf("%v %v", err, seen)
+	}
+	rec, _, _ := r.h.State.Load(nsA)
+	if rec.Current != first || rec.Previous != second || rec.Env["APP_V"] != "1" {
+		t.Fatalf("%+v", rec)
+	}
+	if !strings.Contains(r.sys.names(), "Start:"+first+":1") || strings.Contains(r.sys.names(), "Dump") || strings.Contains(r.sys.names(), "Migrate") {
+		t.Fatalf("%s", r.sys.names())
+	}
+	// a rollback whose start fails restores the version that was current
+	r.sys.fail["Start:"+second] = errors.New("cannot start")
+	r.sys.reset()
+	err, seen = r.run(rb)
+	if err != nil || last(seen) != jobs.RolledBack {
+		t.Fatalf("%v %v", err, seen)
+	}
+}
+
+func TestSameNamespaceIsSerialised(t *testing.T) {
+	r := newRig(t)
+	r.sys.slow = 30 * time.Millisecond
+	j1 := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
+	j2 := r.put(t, nsA, labels("tasks", "none"), "v2", "2")
+	var wg sync.WaitGroup
+	for _, j := range []jobs.Job{j1, j2} {
+		wg.Add(1)
+		go func() { defer wg.Done(); r.run(j) }()
+	}
+	wg.Wait()
+	if atomic.LoadInt32(&r.sys.peak) != 1 {
+		t.Fatalf("two jobs of one namespace ran at once (peak %d)", r.sys.peak)
+	}
+}
+
+func TestDownloadsAreCleanedUp(t *testing.T) {
+	r := newRig(t)
+	r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1"))
+	bad := r.put(t, nsA, labels("deploy", "none"), "v2", "1")
+	r.run(bad)
+	if ents, _ := filepath.Glob(filepath.Join(r.h.Cfg.WorkDir, "*")); len(ents) != 0 {
+		t.Fatalf("leftover downloads: %v", ents)
+	}
+}
