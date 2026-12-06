@@ -99,8 +99,8 @@ Nothing in `~/.config/union/run/` is the only copy of anything you cannot recrea
 
 Backup is optional and off until you turn it on.
 
-1. In the platform layer, apply (it creates the `backups` container and its lifecycle rule; `backup_retention_days` defaults to 35). Note the outputs `backups_container_id`, `backups_url` and `image_writer_role_name`.
-2. In the identity layer's tfvars set `backups_container_id` and `image_writer_role_name` (the example file shows both) and apply: the host identity gets the write-only role (create, no overwrite, no delete) and read on that one container.
+1. In the platform layer, apply (it creates the `backups` container and its lifecycle rule, which moves backups to the cold tier within about a day; `backup_retention_days` defaults to 90). Note the outputs `backups_container_id`, `backups_url` and `image_writer_role_name`.
+2. In the identity layer's tfvars set `backups_container_id` and `image_writer_role_name` (the example file shows both) and apply: the host identity gets the write-only role (no delete; see DESIGN.md on overwrite) and read on that one container.
 3. Add `export UNION_BACKUPS_URL=<backups_url>` to the converge header (section 4) and run converge. It writes `union-backup.timer` (daily, 03:30 UTC plus up to 20 minutes) and adds `backups-url` to the service configuration.
 4. Check: `az vm run-command invoke ... --scripts 'systemctl start union-backup.service; journalctl -u union-backup --no-pager -n 20'`, then list the container with your own login (grant yourself Storage Blob Data Reader for the duration, as in section 7) and see `<label>/<timestamp>.dump`.
 
