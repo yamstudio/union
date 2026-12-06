@@ -55,9 +55,10 @@ resource "azurerm_role_assignment" "host_edge_read" {
 # read them back, which a restore the owner starts needs; the host already holds every database in the clear, so reading its own
 # backups adds no exposure. The container is versioned and expires old blobs by a lifecycle rule in the platform layer.
 resource "azurerm_role_assignment" "host_backups_write" {
-  count              = var.backups_container_id == null ? 0 : 1
-  scope              = var.backups_container_id
-  role_definition_id = one(data.azurerm_role_definition.image_writer[*].role_definition_id)
+  count = var.backups_container_id == null ? 0 : 1
+  scope = var.backups_container_id
+  # The full resource id of the definition: the data source's `role_definition_id` is the bare GUID, which Azure refuses.
+  role_definition_id = one(data.azurerm_role_definition.image_writer[*].id)
   principal_id       = var.host_principal_id
   lifecycle {
     precondition {
