@@ -53,3 +53,14 @@ variable "publish_environment" {
     error_message = "publish_environment must be 1 to 64 characters of letters, digits, dot, underscore or hyphen."
   }
 }
+
+variable "github_subject_repository" {
+  description = "How GitHub names the repository in its OIDC subject, when it is not <owner>/<repo>: repositories that use immutable subject claims present <owner>@<owner id>/<repo>@<repo id>. Leave null to use github_repository. Supplied in the gitignored tfvars."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.github_subject_repository == null || can(regex("^[A-Za-z0-9._@-]+/[A-Za-z0-9._@-]+$", coalesce(var.github_subject_repository, "x/x")))
+    error_message = "github_subject_repository must look like <owner>/<repo>, each part optionally followed by @<id>."
+  }
+}

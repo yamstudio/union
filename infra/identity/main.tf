@@ -61,7 +61,7 @@ resource "azuread_application_federated_identity_credential" "publisher" {
   description    = "The release workflow's publish job, in the ${var.publish_environment} environment."
   audiences      = ["api://AzureADTokenExchange"]
   issuer         = "https://token.actions.githubusercontent.com"
-  subject        = "repo:${var.github_repository}:environment:${var.publish_environment}"
+  subject        = "repo:${coalesce(var.github_subject_repository, var.github_repository)}:environment:${var.publish_environment}"
 }
 
 resource "azurerm_role_assignment" "publisher_edge_write" {
