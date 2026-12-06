@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,5 +20,16 @@ func TestReadEnvFile(t *testing.T) {
 	}
 	if env, err := readEnvFile(""); err != nil || len(env) != 0 {
 		t.Fatal("no file must mean no env")
+	}
+}
+
+func TestRemoveTakesAnonymousVolumesWithIt(t *testing.T) {
+	dir := t.TempDir()
+	calls, fake := filepath.Join(dir, "calls"), filepath.Join(dir, "podman")
+	os.WriteFile(fake, []byte("#!/bin/sh\necho \"$@\" >> "+calls+"\n"), 0o700)
+	runner{ctx: context.Background(), pod: fake}.remove([]string{"a", "b"})
+	got, err := os.ReadFile(calls)
+	if want := "rm --force --volumes --time 2 a\nrm --force --volumes --time 2 b\n"; err != nil || string(got) != want {
+		t.Fatalf("%q %v", got, err)
 	}
 }
