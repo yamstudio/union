@@ -32,3 +32,24 @@ variable "edge_container_id" {
   description = "Resource manager id of the container that holds the origin certificate and client CA: the platform layer's edge_container_id output."
   type        = string
 }
+
+variable "github_repository" {
+  description = "The repository whose release workflow publishes the host binaries, as <owner>/<repo>. Supplied in the gitignored tfvars."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", var.github_repository))
+    error_message = "github_repository must look like <owner>/<repo>."
+  }
+}
+
+variable "publish_environment" {
+  description = "Name of the GitHub environment the release workflow's publish job runs in; the federated credential trusts only that environment."
+  type        = string
+  default     = "release"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]{1,64}$", var.publish_environment))
+    error_message = "publish_environment must be 1 to 64 characters of letters, digits, dot, underscore or hyphen."
+  }
+}

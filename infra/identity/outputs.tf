@@ -18,3 +18,19 @@ output "deploy_role_id" {
   description = "Id of the deploy app role."
   value       = random_uuid.deploy_role.result
 }
+
+# For the repository's `release` environment variables (PUBLISH_CLIENT_ID, PUBLISH_TENANT_ID).
+output "publisher_client_id" {
+  description = "Client id of the release publisher: the release environment's PUBLISH_CLIENT_ID."
+  value       = azuread_application.publisher.client_id
+}
+
+output "tenant_id" {
+  description = "Directory (tenant) id: the release environment's PUBLISH_TENANT_ID."
+  value       = data.azuread_client_config.current.tenant_id
+}
+
+output "publisher_account_name" {
+  description = "Storage account that holds the edge container: the release environment's PUBLISH_ACCOUNT."
+  value       = element(split("/", var.edge_container_id), 8)
+}
