@@ -340,8 +340,15 @@ SSH
     local imds=${UNION_TEST_IMDS_URL:-"http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/"} token
     token=$(curl -fsS --max-time 10 -H 'Metadata: true' "$imds" | sed -n 's/.*"access_token" *: *"\([^"]*\)".*/\1/p')
     [[ -n $token ]] || die "could not get a storage token from the host identity"
-    printf 'Authorization: Bearer %s\nx-ms-version: 2023-11-03\n' "$token" | curl -fsS --max-time 30 -H @- -o "$2" "$blob_url/$1" \
+    # A blob the owner has not uploaded yet (404) is not an error: the candidate stays empty and the edge waits. Anything else is fatal.
+    local code
+    code=$(printf 'Authorization: Bearer %s\nx-ms-version: 2023-11-03\n' "$token" | curl -sS --max-time 30 -H @- -o "$2" -w '%{http_code}' "$blob_url/$1") \
       || die "could not read $1 from the platform storage"
+    case $code in
+      200) ;;
+      404) : >"$2" ;;
+      *)   : >"$2"; die "could not read $1 from the platform storage (HTTP $code)" ;;
+    esac
   }
   candidate() { # candidate <local file or empty> <blob name> <out>: copy or fetch a candidate, empty out when there is none
     : >"$3"
