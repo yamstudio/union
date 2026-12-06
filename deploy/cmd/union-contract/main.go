@@ -37,6 +37,14 @@ type runner struct {
 	pod string // podman binary
 }
 
+// remove deletes the throwaway containers and their anonymous volumes: the Postgres image declares one for its data directory, which
+// would otherwise stay behind after every run.
+func (r runner) remove(names []string) {
+	for _, n := range names {
+		_, _ = r.podman(nil, "rm", "--force", "--volumes", "--time", "2", n)
+	}
+}
+
 func (r runner) podman(stdin *os.File, args ...string) (string, error) {
 	c := exec.CommandContext(r.ctx, r.pod, args...)
 	if stdin != nil {
@@ -204,9 +212,7 @@ func run() int {
 	tag := hex.EncodeToString(suffix)
 	var started []string
 	defer func() {
-		for _, n := range started {
-			_, _ = runner{ctx: context.Background(), pod: "podman"}.podman(nil, "rm", "--force", "--time", "2", n)
-		}
+		runner{ctx: context.Background(), pod: r.pod}.remove(started)
 	}()
 
 	// 4. The database: a role and a database named like the label, reachable only over the socket directory.
