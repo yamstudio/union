@@ -151,7 +151,7 @@ func okDesc(d descriptor.Descriptor) error {
 	if err := okLabel(d.Label); err != nil {
 		return err
 	}
-	if !healthRE.MatchString(d.HealthPath) {
+	if !healthRE.MatchString(d.HealthPath) || strings.Contains(d.HealthPath, "..") || strings.Contains(d.HealthPath, "//") {
 		return invalid("health path")
 	}
 	if d.MemoryMiB < 32 || d.MemoryMiB > 1<<20 {

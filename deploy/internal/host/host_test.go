@@ -889,3 +889,19 @@ func TestEnsureUserRefusesAStorageDriverItDoesNotKnow(t *testing.T) {
 		}
 	}
 }
+
+func TestHostRefusesATraversingHealthPath(t *testing.T) {
+	s, fx, _ := newSys(t)
+	s.EnsureUser(context.Background(), "tasks")
+	fx.calls = nil
+	d := desc("tasks")
+	for _, p := range []string{"/..", "/a/../b", "//x"} {
+		d.HealthPath = p
+		if err := s.Probe(context.Background(), "tasks", d); err == nil || !strings.Contains(err.Error(), "invalid") {
+			t.Errorf("%q: %v", p, err)
+		}
+		if err := s.Start(context.Background(), "tasks", image, d, nil); err == nil {
+			t.Errorf("start accepted %q", p)
+		}
+	}
+}

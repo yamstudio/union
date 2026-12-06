@@ -210,3 +210,21 @@ func FuzzFromLabels(f *testing.F) {
 		}
 	})
 }
+
+// Found by the fuzzer in CI: a health path of "/.." was accepted.
+func TestHealthPathCannotTraverse(t *testing.T) {
+	for _, p := range []string{"/..", "/../x", "/a/../b", "//x", "/a//b", "/..png"} { // any ".." is refused, as for the migrate path
+		l := good()
+		l["union.health-path"] = p
+		if _, err := FromLabels(l, 256); err == nil {
+			t.Errorf("%q accepted", p)
+		}
+	}
+	for _, p := range []string{"/health", "/", "/a/b.c", "/a-b_c~d"} {
+		l := good()
+		l["union.health-path"] = p
+		if _, err := FromLabels(l, 256); err != nil {
+			t.Errorf("%q refused: %v", p, err)
+		}
+	}
+}

@@ -71,7 +71,7 @@ func FromLabels(labels map[string]string, maxMemoryMiB int) (Descriptor, error) 
 		return Descriptor{}, bad("port-kind")
 	}
 	if v, ok := get["health-path"]; ok {
-		if !healthRE.MatchString(v) {
+		if !healthRE.MatchString(v) || strings.Contains(v, "..") || strings.Contains(v, "//") {
 			return Descriptor{}, bad("health-path")
 		}
 		d.HealthPath = v
