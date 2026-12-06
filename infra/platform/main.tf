@@ -137,15 +137,9 @@ resource "azurerm_virtual_machine_data_disk_attachment" "data" {
 
 # ---- storage -----------------------------------------------------------------------------------------------------------------
 
-resource "random_string" "storage_suffix" {
-  length  = 6
-  upper   = false
-  special = false
-}
-
 # Entra-only: no account keys, no shared access signatures, no public blobs.
 resource "azurerm_storage_account" "main" {
-  name                            = "${substr(replace(var.name, "-", ""), 0, 16)}${random_string.storage_suffix.result}"
+  name                            = "${var.name}storage"
   location                        = azurerm_resource_group.main.location
   resource_group_name             = azurerm_resource_group.main.name
   account_tier                    = "Standard"
