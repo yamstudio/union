@@ -28,6 +28,10 @@ type System interface {
 	Probe(ctx context.Context, label string, d descriptor.Descriptor) error
 	Stop(ctx context.Context, label string) error
 	WriteEdge(ctx context.Context, label string, d descriptor.Descriptor) error
+	// Usage measures the bytes a namespace holds: its image store and its data directory. Prune removes every image in the namespace's
+	// store that is not in keep (the images a rollback or a restart needs); an image in use is never forced out.
+	Usage(ctx context.Context, label string) (store, data int64, err error)
+	Prune(ctx context.Context, label string, keep []string) error
 	// HasImage reports whether the namespace user's store holds the image id; Active whether its service is running. Both answer false
 	// on any doubt: the reconcile pass then repeats an idempotent step.
 	HasImage(ctx context.Context, label, image string) bool
@@ -40,7 +44,15 @@ type Config struct {
 	WorkDir      string // downloads land here and are removed after the job
 	MaxMemoryMiB int
 	Scan         descriptor.Limits
+	// Caps (zero means unchecked, for tests only; the binary always sets them). A deployment that would exceed one is refused with the
+	// previous version left running.
+	MaxNamespaces int // bound labels
+	StoreCapMiB   int // one namespace's image store, counting the incoming archive
+	DataCapMiB    int // one namespace's data directory, checked at deploy time
 }
+
+// ErrLimit is returned when a platform cap refuses a deployment.
+var ErrLimit = errors.New("platform limit reached")
 
 // Helper implements api.Helper.
 type Helper struct {
@@ -48,8 +60,9 @@ type Helper struct {
 	Sys   System
 	State *state.Table
 
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	mu     sync.Mutex
+	locks  map[string]*sync.Mutex
+	bindMu sync.Mutex // the namespace cap and the claim of a new label happen together
 }
 
 func (h *Helper) lock(ns string) *sync.Mutex {
@@ -90,8 +103,8 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 		return err
 	}
 	// The label is claimed only after the archive proved to be a valid image of this shape, and before any user exists.
-	if err := h.State.Bind(j.NS, d.Label); err != nil {
-		return fmt.Errorf("bind label: %w", err)
+	if err := h.bind(j.NS, d.Label); err != nil {
+		return err
 	}
 	if err := h.Sys.EnsureUser(ctx, d.Label); err != nil {
 		return fmt.Errorf("user: %w", err)
@@ -101,13 +114,16 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 			return fmt.Errorf("database: %w", err)
 		}
 	}
-	image, err := h.Sys.Load(ctx, d.Label, path)
-	if err != nil {
-		return fmt.Errorf("load: %w", err)
-	}
 	rec, _, err := h.State.Load(j.NS)
 	if err != nil {
 		return err
+	}
+	if err := h.makeRoom(ctx, d.Label, rec, path); err != nil {
+		return err
+	}
+	image, err := h.Sys.Load(ctx, d.Label, path)
+	if err != nil {
+		return fmt.Errorf("load: %w", err)
 	}
 	if d.Database == "postgres" {
 		progress(jobs.Migrating, "")
@@ -138,7 +154,66 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 	if err := h.State.Save(j.NS, rec); err != nil {
 		return fmt.Errorf("record: %w", err)
 	}
+	// What is no longer current or previous is dead weight; a failure here only leaves it for the next deployment.
+	_ = h.Sys.Prune(ctx, d.Label, keepList(rec))
 	progress(jobs.Healthy, "")
+	return nil
+}
+
+func keepList(r state.Record) []string {
+	keep := []string{r.Current}
+	if r.Previous != "" {
+		keep = append(keep, r.Previous)
+	}
+	return keep
+}
+
+// bind claims the label, refusing a new namespace once the platform holds its maximum.
+func (h *Helper) bind(ns, label string) error {
+	h.bindMu.Lock()
+	defer h.bindMu.Unlock()
+	if h.Cfg.MaxNamespaces > 0 {
+		if _, known, err := h.State.LabelOf(ns); err != nil {
+			return err
+		} else if !known {
+			labels, err := h.State.Labels()
+			if err != nil {
+				return err
+			}
+			if len(labels) >= h.Cfg.MaxNamespaces {
+				return fmt.Errorf("bind label: %w: namespaces", ErrLimit)
+			}
+		}
+	}
+	if err := h.State.Bind(ns, label); err != nil {
+		return fmt.Errorf("bind label: %w", err)
+	}
+	return nil
+}
+
+// makeRoom prunes the namespace's store down to the images it needs, then refuses the deployment if the store plus the incoming archive
+// or the data directory is over its cap. Only this namespace is ever affected.
+func (h *Helper) makeRoom(ctx context.Context, label string, rec state.Record, archive string) error {
+	if h.Cfg.StoreCapMiB == 0 && h.Cfg.DataCapMiB == 0 {
+		return nil
+	}
+	if rec.Current != "" {
+		_ = h.Sys.Prune(ctx, label, keepList(rec))
+	}
+	store, data, err := h.Sys.Usage(ctx, label)
+	if err != nil {
+		return fmt.Errorf("usage: %w", err)
+	}
+	var incoming int64
+	if fi, err := os.Stat(archive); err == nil {
+		incoming = fi.Size()
+	}
+	if c := int64(h.Cfg.StoreCapMiB) << 20; c > 0 && store+incoming > c {
+		return fmt.Errorf("%w: image store", ErrLimit)
+	}
+	if c := int64(h.Cfg.DataCapMiB) << 20; c > 0 && data > c {
+		return fmt.Errorf("%w: data directory", ErrLimit)
+	}
 	return nil
 }
 

@@ -52,11 +52,21 @@ func TestLoadRejectsMalformedAndDuplicate(t *testing.T) {
 		os.WriteFile(p, []byte(s), 0o600)
 		return p
 	}
-	if _, err := Load(write("tenant=00000000-0000-0000-0000-000000000000\ntenant=00000000-0000-0000-0000-000000000000\n")); err == nil {
-		t.Error("duplicate key accepted")
+	valid := "tenant=00000000-0000-0000-0000-000000000000\naudience-uri=api://x\naudience-id=00000000-0000-0000-0000-0000000000aa\nimages-url=https://s.example.net/i\ndomain=example.com\n"
+	// Each of these would be accepted but for the one line under test, so the refusal is for that line alone.
+	for name, extra := range map[string]string{
+		"duplicate key":        "domain=example.org\n",
+		"line without equals":  "garbage\n",
+		"empty key":            "=x\n",
+		"unknown key":          "skip=1\n",
+		"login url with slash": "login-url=https://login.example.com/\n",
+	} {
+		if _, err := Load(write(valid + extra)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
 	}
-	if _, err := Load(write("garbage\n")); err == nil {
-		t.Error("malformed line accepted")
+	if _, err := Load(write(valid)); err != nil {
+		t.Errorf("the base file must be valid: %v", err)
 	}
 	if _, err := Load(filepath.Join(dir, "missing")); err == nil {
 		t.Error("missing file accepted")

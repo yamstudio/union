@@ -326,6 +326,7 @@ print -- "rollback: $r"
 check "rollback is healthy and serves the previous image" "[[ '$r' == healthy* ]] && [[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v1* ]]"
 check "rollback restored the previous environment" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-1 ]]"
 check "a rollback for a job of another namespace is a 404" "[[ \"\$(api call b POST /v1/deployments/$id2/rollback)\" == '404 ' ]]"
+check "the image store holds only the current and the previous image (old ones are pruned)" "[[ \"\$(asuser e2eapp podman images -q --no-trunc | sort -u | wc -l)\" -le 2 ]]"
 
 # A first deployment that never becomes healthy must not keep running or be exposed.
 r=$(api deploy b "$(bodyB f1 '{"APP_FAIL_HEALTH":"1"}')") || true

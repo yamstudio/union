@@ -53,6 +53,20 @@ jobs:
       - run: go vet ./...
       - run: test -z "$(gofmt -l .)"
       - run: go test -race -count=1 ./...
+      # D8: the parsers that face the network or an untrusted archive are fuzzed on every change (a short run; the seed corpus and the
+      # invariants live in the *_test.go files). A failing input is written to testdata/fuzz and fails the job.
+      - name: Fuzz the parsers
+        run: |
+          for t in request:FuzzParseDeployment descriptor:FuzzScanArchive descriptor:FuzzFromLabels config:FuzzRead ipc:FuzzReadLine; do
+            go test -run='^$' -fuzz="^${t#*:}\$" -fuzztime=20s "./internal/${t%%:*}"
+          done
+      # The hosts are arm64: the three binaries must cross-compile, and the same source must build the same bytes (their sha256 is pinned).
+      - name: Cross-compile for arm64, reproducibly
+        working-directory: .
+        run: |
+          ops/release/build-binaries.sh -a arm64 "$RUNNER_TEMP/b1"
+          ops/release/build-binaries.sh -a arm64 "$RUNNER_TEMP/b2" >/dev/null
+          cmp "$RUNNER_TEMP/b1/SHA256SUMS" "$RUNNER_TEMP/b2/SHA256SUMS"
 
   # Terraform layers, offline only: format and validate (no backend, no credentials, no plan). Not yet a required check.
   terraform:
