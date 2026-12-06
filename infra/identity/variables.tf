@@ -1,0 +1,35 @@
+variable "subscription_id" {
+  description = "Subscription that holds the platform resources. Supplied in the gitignored tfvars, never committed."
+  type        = string
+}
+
+variable "api_name" {
+  description = "Name part of the union API's identifier URI (api://<name>) and its display name."
+  type        = string
+  default     = "union-deploy-api"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]{1,64}$", var.api_name))
+    error_message = "api_name must be 1 to 64 characters of letters, digits, dot, underscore or hyphen."
+  }
+}
+
+variable "host_principal_id" {
+  description = "Object id of the VM's managed identity: the platform layer's host_principal_id output."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", var.host_principal_id))
+    error_message = "host_principal_id must be a GUID."
+  }
+}
+
+variable "images_container_id" {
+  description = "Resource manager id of the images container: the platform layer's images_container_id output."
+  type        = string
+}
+
+variable "edge_container_id" {
+  description = "Resource manager id of the container that holds the origin certificate and client CA: the platform layer's edge_container_id output."
+  type        = string
+}
