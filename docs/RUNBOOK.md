@@ -1,0 +1,102 @@
+# Runbook: bringing a deployment up
+
+The owner's one-time steps, in order, for a first bring-up or a full rebuild. `DESIGN.md` says what exists and why; this file says what to do and in which order. It holds no real values: every name, id, address and domain below is a placeholder, and the real ones live outside the repository (section 0). Nothing here is run by CI.
+
+Placeholders: `<name>` is the codename (`NAMING.md`), `<rg>` the resource group, `<account>` the platform storage account, `<vm>` the VM, `<domain>` the public domain, `<deploy host>` the host name of the deploy endpoint, `<owner>/<repo>` this repository.
+
+## 0. Where private values live
+
+- `terraform.tfvars` in each layer directory (gitignored) and the two backend files, `backend.hcl` and `backend-identity.hcl`, in `~/.config/union/` (mode 600).
+- A private working directory `~/.config/union/run/` (mode 700) for the run script, the CSR, the signed certificate and the client certificate material. Nothing in it is the only copy of anything (section 10).
+- `~/.config/union/private-terms` (one term per line) feeds the data guard. Add every derived name there as it appears.
+- Run `scripts/check-no-data.zsh -a` before every commit.
+
+## 1. Platform layer
+
+1. Copy `infra/platform/terraform.tfvars.example` to `terraform.tfvars` and fill it in: subscription, `name`, `resource_group_name` (the owner's choice, not derived), region, an SSH public key (Azure requires one at creation; nothing can reach port 22), the CDN's published IPv4 ranges.
+2. The first apply has no state account yet, so it uses local state: add an untracked `backend_override.tf` containing `terraform { backend "local" {} }`, then `terraform init -reconfigure`, `terraform plan -out`, read the plan, `terraform apply <plan>`.
+3. Write `~/.config/union/backend.hcl` from `backend.hcl.example` (resource group, `<account>`, container `tfstate-platform`, key `<name>.tfstate`, `use_azuread_auth = true`).
+4. Delete `backend_override.tf` and run `terraform init -migrate-state -force-copy -backend-config=<backend.hcl>`. The layer grants the applying login Storage Blob Data Contributor on the two state containers only (subscription ownership does not include blob data rights); the role takes a few minutes to propagate, so retry on a 403.
+5. `terraform plan` must say no changes. Keep the old local state file until then, then delete it.
+
+The storage account name is `<name>stg` and fails the apply if the name is taken anywhere in Azure; pick another purpose suffix in that case.
+
+## 2. Identity layer
+
+1. `infra/identity/terraform.tfvars`: subscription, `api_name` (the codename), `github_repository`, and the platform outputs `host_principal_id`, `images_container_id`, `edge_container_id`.
+2. `~/.config/union/backend-identity.hcl` is the platform backend file with container `tfstate-identity`.
+3. `terraform init -backend-config=<backend-identity.hcl>`, plan, read, apply.
+4. If the repository presents immutable OIDC subjects (`<owner>@<id>/<repo>@<id>`), the publisher's federated credential will not match the plain `owner/repo` form and the first publish fails at sign-in with a "no matching federated identity record" error that prints the subject it saw. Put that value in `github_subject_repository` in the tfvars and apply again.
+
+## 3. The release environment and the first release
+
+1. In the repository settings create the `release` environment with the owner as required reviewer.
+2. Set three variables **on the environment** (not the repository): `PUBLISH_CLIENT_ID`, `PUBLISH_TENANT_ID`, `PUBLISH_ACCOUNT`, from the identity layer's outputs `publisher_client_id`, `tenant_id` and `publisher_account_name`.
+3. Publish a release with a `v*` tag on a commit on `master` (only admins can create the tag). The workflow builds the three arm64 binaries and prints their sha256 values; the `publish` job waits for the reviewer, then uploads to `bin/` in the `edge` container.
+4. Read the three `UNION_DEPLOY_SHA256_*` values from the run's log (the build is reproducible: the same source gives the same values).
+
+## 4. The converge run script
+
+Converge reaches the VM through Azure run-command with the owner's own login; there is no SSH.
+
+1. Build the bundle: `ops/converge/build-bundle.zsh <out>`.
+2. Prepend a private header (in `~/.config/union/run/`, mode 600) that exports, one per line: `UNION_EDGE_LABEL_DOMAIN=<domain>`, `UNION_EDGE_BLOB_URL=<the edge container URL>`, `UNION_DEPLOY_TENANT=<tenant id>`, `UNION_DEPLOY_AUDIENCE_URI=api://<name>`, `UNION_DEPLOY_AUDIENCE_ID=<API client id>`, `UNION_IMAGES_URL=<the images container URL>` and the three `UNION_DEPLOY_SHA256_*`. The URLs come from the platform outputs, the ids from the identity outputs. Check it with `bash -n`; the script must stay under 256 KB.
+3. Run: `az vm run-command invoke -g <rg> -n <vm> --command-id RunShellScript --scripts @<script>`.
+4. The output is capped and shows only the end. A second run is idempotent: it prints `changed:` lines for anything it did and ends with the `verify` list. Any `FAIL:` line is a real finding.
+
+The first run on a fresh host installs the firewall first, then packages, users, Postgres, SSH hardening (sshd is disabled; the serial console and run-command are the ways in), the origin key and CSR, and, once the binaries are published, the three deploy services. With no certificate in storage yet, the edge stays stopped and `verify` says so; that is not an error.
+
+## 5. The origin certificate
+
+1. Read the CSR from the host with run-command: `cat /etc/union/tls/origin.csr`. The private key never leaves the host.
+2. At the CDN, create an origin certificate from your own CSR for the wildcard name and the apex (the CSR carries both). Pick the longest validity. Save the PEM it returns.
+3. Check it before uploading: `openssl x509 -in origin.pem -noout -issuer -enddate -ext subjectAltName`, and that its public key equals the CSR's (`openssl x509 -noout -pubkey` against `openssl req -noout -pubkey`, hashed).
+4. Zone settings: encryption mode strict (the CDN validates the origin certificate), a proxied wildcard record to the VM's static address (the apex only if you want to serve it; the edge closes the connection for unknown hosts), and no cache-everything or rewriting features.
+
+## 6. The per-zone client certificate
+
+The default client certificate for origin pulls is shared by every customer of the CDN and proves only "came through the CDN". The per-zone one proves "came through this zone". You make it yourself:
+
+1. A CA of your own, then a client **leaf** signed by it. The CDN rejects a self-signed certificate that is itself a CA ("missing leaf certificate"), so the leaf must be `CA:FALSE` with `clientAuth`:
+```
+umask 077
+openssl ecparam -name prime256v1 -genkey -noout -out client-ca.key
+openssl req -new -x509 -key client-ca.key -subj "/O=union-client-ca" -days 3650 \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out client-ca.pem
+openssl ecparam -name prime256v1 -genkey -noout -out client.key
+openssl req -new -key client.key -subj "/O=union-client" -out client.csr
+openssl x509 -req -in client.csr -CA client-ca.pem -CAkey client-ca.key -CAcreateserial -days 3650 \
+  -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth") \
+  -out client.pem
+```
+2. Create an API token scoped to this one zone with the certificate-edit permission. Upload `client.pem` and `client.key` to the zone's origin client-certificate setting through the CDN's API, building the JSON with `jq -n --rawfile c client.pem --rawfile k client.key '{certificate:$c, private_key:$k}'` and sending it with `--data @-` so the key is never on a command line. Read the token with `read -s` in a plain terminal, not through any assistant, and `unset` it afterwards.
+3. Enable the zone's origin client-certificate setting through the same API and read it back.
+4. Delete the token.
+5. The **client CA** the host trusts is `client-ca.pem`, not the leaf.
+
+Enable the setting before the host starts requiring the certificate (section 8); otherwise visitors get connection errors until it is on.
+
+## 7. Upload to the edge container
+
+1. Grant yourself Storage Blob Data Contributor on the `edge` container for the duration (your login has data rights only on the state containers by design).
+2. `az storage blob upload --auth-mode login --account-name <account> -c edge -n origin.pem -f origin.pem --overwrite true` and the same for `client-ca.pem` (the blob names are fixed). A new role assignment takes minutes to take effect; retry on an authorization error.
+3. Remove your role assignment afterwards. The storage account's delete lock covers the role assignments beneath it, so Azure refuses: destroy only the lock (`terraform apply -destroy -target=azurerm_management_lock.storage` in the platform layer), delete the role assignment, then run the platform apply again, which recreates the lock (plan: one to add, nothing else). Check that the lock exists again.
+
+## 8. Start the edge and check it
+
+1. Run the converge script again. It reads both blobs with the host's own identity, refuses a certificate that is not a certificate, does not match the host's key, names the wrong host or expires within seven days, installs them and starts nginx. `verify` must end without a `FAIL:` line and report the certificate's days left.
+2. From outside: `https://<deploy host>/healthz` answers 200. An unknown host or the apex gets the CDN's connection error (nginx closes the connection by design). A 503 right after converge is healthd's once-a-minute check catching up; retry after a minute.
+
+## 9. After a rebuild
+
+Apply platform, then identity, then run the converge script (sections 4 and 8). The data disk keeps the host state; the helper reconciles every namespace at start. The origin key is on the data disk, so the certificate stays valid; if the data disk was lost, section 5 repeats from the CSR. An app not deployed within the image retention period must be deployed again by hand (DESIGN R18).
+
+## 10. Cleanup and what is safe to delete
+
+Nothing in `~/.config/union/run/` is the only copy of anything you cannot recreate. After section 8 you can delete `client.csr`, the CA serial file, `origin.csr`, `origin.pem`, `client.pem`, `client.key` (the CDN holds its own copy) and `client-ca.key` (it can mint client certificates for your origin and nothing needs it day to day; a rotation replaces the whole CA and `client-ca.pem`). Keep the run script until the next converge; rebuild it from a merged tree. Never delete the two backend files or `private-terms`. Delete the API token at the CDN and remove your temporary role (section 7).
+
+## 11. Renewal and rotation
+
+- **Origin certificate:** `verify` reports the days left. Sign a new CSR (`openssl req` on the host with the same key, or delete the CSR and let converge write a new one), upload `origin.pem`, run converge. A refused replacement leaves the edge serving the old one.
+- **Client certificate:** repeat section 6 with a new CA, upload the new `client-ca.pem` and the new client certificate, and make the CDN side current first or at the same time; converge swaps `client-ca.pem` the same way as the origin certificate.
+- **Binaries:** a new tag, a reviewer approval, new hashes in the header, converge.

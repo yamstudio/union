@@ -83,6 +83,14 @@ check "first run installed packages, firewall, postgres config, update policy" \
   "grep -q 'changed: packages' $tmp/run1.txt && grep -q 'nftables table union loaded' $tmp/run1.txt && grep -q 'union.conf' $tmp/run1.txt && grep -q 52union-unattended $tmp/run1.txt"
 check "second run changes nothing" "bundle > $tmp/run2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/run2.txt"
 check "verify passes" "bundle verify > $tmp/verify.txt 2>&1 && ! grep -q FAIL $tmp/verify.txt && grep -q 'only 443 is open' $tmp/verify.txt"
+check "sshd is disabled and not listening (the image ships it, as the cloud image does)" "! sh 'systemctl is-active --quiet ssh; ss -ltnH | grep -q :22' && grep -q 'ssh.* disabled' $tmp/run1.txt"
+check "the resolver drop-in turns off LLMNR and mDNS" "sh 'grep -q LLMNR=no /etc/systemd/resolved.conf.d/50-union.conf && grep -q MulticastDNS=no /etc/systemd/resolved.conf.d/50-union.conf'"
+# The listener check: a loopback listener with an interface suffix (what the resolver stub looks like) passes, a wildcard one fails.
+sh 'systemd-run -q --unit=lstub socat TCP-LISTEN:5300,bind=127.0.0.53,interface=lo,fork,reuseaddr EXEC:true; sleep 1' > /dev/null
+check "a loopback listener with an interface suffix is not a failure" "sh 'ss -ltnH | grep -q 127.0.0.53%lo:5300' && bundle verify > $tmp/vloop.txt 2>&1 && ! grep -q FAIL $tmp/vloop.txt"
+sh 'systemctl stop lstub; systemd-run -q --unit=lwild socat TCP-LISTEN:5301,reuseaddr,fork EXEC:true; sleep 1' > /dev/null
+check "a wildcard listener fails verify" "! bundle verify > $tmp/vwild.txt 2>&1 && grep -q 'FAIL: no non-loopback TCP listener' $tmp/vwild.txt"
+sh 'systemctl stop lwild' > /dev/null
 check "print-edge-config prints the edge: closes unknown hosts, requires the client certificate" "bundle print-edge-config | grep -q 'return 444' && bundle print-edge-config | grep -q ssl_verify_client"
 
 # Refusals.
@@ -194,7 +202,7 @@ sh 'mkdir -p /tmp/blob/edge && cd /tmp/pki
     cat > /tmp/blobd.sh <<"STUB"
 read -r method path rest; auth=no
 while read -r -t 1 line; do line=${line%$'"'"'\r'"'"'}; [[ -z $line ]] && break; [[ $line == "Authorization: Bearer tok-secret-123" ]] && auth=yes; done
-if [[ $auth == yes && -f /tmp/blob$path ]]; then printf "HTTP/1.0 200 OK\r\n\r\n"; cat /tmp/blob$path; else printf "HTTP/1.0 403 Forbidden\r\n\r\n"; fi
+if [[ $auth != yes ]]; then printf "HTTP/1.0 403 Forbidden\r\n\r\n"; elif [[ -f /tmp/blob$path ]]; then printf "HTTP/1.0 200 OK\r\n\r\n"; cat /tmp/blob$path; else printf "HTTP/1.0 404 Not Found\r\n\r\n"; fi
 STUB
     cat > /tmp/imds.sh <<"STUB"
 while read -r -t 1 line; do [[ ${#line} -le 1 ]] && break; done
@@ -207,6 +215,13 @@ if (( rc )); then tail -8 $tmp/edge3.txt >&2; fi
 check "a replacement certificate read from storage is installed and nginx restarted" "[[ $rc == 0 ]] && grep -q 'changed: /etc/union/tls/origin.crt' $tmp/edge3.txt && grep -q 'nginx restarted' $tmp/edge3.txt"
 check "the storage token never reaches an output" "! grep -q tok-secret-123 $tmp/edge3.txt"
 check "the edge still answers after the replacement" "[[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+# A blob that has not been uploaded yet (404) is not an error: converge succeeds and the installed certificate stays.
+sh 'mv /tmp/blob/edge /tmp/blob/edge.away' > /dev/null
+podman exec -e UNION_PATCH=dry-run -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge -e UNION_TEST_ALLOW_HTTP=1 -e UNION_TEST_IMDS_URL=http://127.0.0.1:8091/token $name bash /ops/bundle.sh > $tmp/edge4.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -8 $tmp/edge4.txt >&2; fi
+check "an absent certificate blob (404) is not an error and changes nothing" "[[ $rc == 0 ]] && ! grep -q 'origin.crt' $tmp/edge4.txt && ! grep -q 'could not read' $tmp/edge4.txt"
+check "the edge still answers with the installed certificate" "[[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+sh 'mv /tmp/blob/edge.away /tmp/blob/edge' > /dev/null
 sh "systemctl stop lblobd limds" > /dev/null
 check "a plain http storage URL is refused" "! podman exec -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge $name bash /ops/bundle.sh > $tmp/e.txt 2>&1 && grep -q 'https' $tmp/e.txt"
 
