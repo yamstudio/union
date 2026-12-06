@@ -1,0 +1,154 @@
+package descriptor
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func good() map[string]string {
+	return map[string]string{"union.label": "tasks", "union.database": "postgres", "union.health-path": "/health", "union.memory": "512",
+		"union.migrate": "/app/migrate", "union.public-paths": "/icon.png,/manifest.webmanifest", "org.example.other": "ignored"}
+}
+
+func TestAcceptsAndClamps(t *testing.T) {
+	d, err := FromLabels(good(), 256)
+	if err != nil || d.Label != "tasks" || d.MemoryMiB != 256 || d.Database != "postgres" || len(d.PublicPaths) != 2 || d.Migrate != "/app/migrate" {
+		t.Fatalf("%+v %v", d, err)
+	}
+	d, err = FromLabels(map[string]string{"union.label": "ab", "union.database": "none"}, 256)
+	if err != nil || d.HealthPath != "/health" || d.MemoryMiB != 256 {
+		t.Fatalf("defaults: %+v %v", d, err)
+	}
+}
+
+func TestRefuses(t *testing.T) {
+	mod := func(k, v string) map[string]string {
+		m := good()
+		if v == "-" {
+			delete(m, k)
+		} else {
+			m[k] = v
+		}
+		return m
+	}
+	cases := map[string]map[string]string{
+		"no label":             mod("union.label", "-"),
+		"reserved label":       mod("union.label", "deploy"),
+		"label with dot":       mod("union.label", "a.b"),
+		"unknown union key":    mod("union.privileged", "true"),
+		"port kind tcp":        mod("union.port-kind", "tcp"),
+		"health with query":    mod("union.health-path", "/h?x=1"),
+		"health traversal-ish": mod("union.health-path", "/a b"),
+		"memory text":          mod("union.memory", "lots"),
+		"memory tiny":          mod("union.memory", "1"),
+		"database other":       mod("union.database", "mysql"),
+		"no database":          mod("union.database", "-"),
+		"migrate relative":     mod("union.migrate", "app/migrate"),
+		"migrate dotdot":       mod("union.migrate", "/app/../bin/sh"),
+		"migrate with space":   mod("union.migrate", "/app/migrate --x"),
+		"public html":          mod("union.public-paths", "/admin.html"),
+		"public root":          mod("union.public-paths", "/"),
+		"public api":           mod("union.public-paths", "/api/data.png"),
+		"public too many":      mod("union.public-paths", strings.Repeat("/a.png,", 9)+"/a.png"),
+	}
+	for name, l := range cases {
+		if _, err := FromLabels(l, 256); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+type ent struct {
+	name string
+	body []byte
+	typ  byte
+}
+
+func archive(t *testing.T, ents []ent) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range ents {
+		typ := e.typ
+		if typ == 0 {
+			typ = tar.TypeReg
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: e.name, Size: int64(len(e.body)), Mode: 0644, Typeflag: typ}); err != nil {
+			t.Fatal(err)
+		}
+		tw.Write(e.body)
+	}
+	tw.Close()
+	gz.Close()
+	return buf.Bytes()
+}
+
+const cfgName = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json"
+
+func image(labels map[string]string) []ent {
+	cfg, _ := json.Marshal(map[string]any{"config": map[string]any{"Labels": labels}})
+	man, _ := json.Marshal([]map[string]any{{"Config": cfgName, "RepoTags": []string{"x"}, "Layers": []string{"l/layer.tar"}}})
+	return []ent{{name: "l/layer.tar", body: bytes.Repeat([]byte("x"), 4096)}, {name: cfgName, body: cfg}, {name: "manifest.json", body: man}}
+}
+
+func TestScanReadsLabels(t *testing.T) {
+	got, err := ScanArchive(bytes.NewReader(archive(t, image(good()))), DefaultLimits)
+	if err != nil || got["union.label"] != "tasks" {
+		t.Fatalf("%v %v", got, err)
+	}
+	// manifest before config also works
+	e := image(good())
+	e[1], e[2] = e[2], e[1]
+	if _, err := ScanArchive(bytes.NewReader(archive(t, e)), DefaultLimits); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScanRefusesHostileArchives(t *testing.T) {
+	lim := DefaultLimits
+	lim.MaxEntries = 50
+	lim.MaxDecompressed = 1 << 20
+	lim.MaxSmallEntry = 4096
+	many := []ent{}
+	for i := 0; i < 60; i++ {
+		many = append(many, ent{name: "f" + string(rune('a'+i%26)) + string(rune('a'+i/26)), body: []byte("x")})
+	}
+	bomb := append(image(good()), ent{name: "l/bomb.tar", body: bytes.Repeat([]byte{0}, 2<<20)})
+	dup := append(image(good()), ent{name: "manifest.json", body: []byte("[]")})
+	twoImages := image(good())
+	twoImages[2].body = []byte(`[{"Config":"` + cfgName + `"},{"Config":"` + cfgName + `"}]`)
+	wrongCfg := image(good())
+	wrongCfg[2].body = []byte(`[{"Config":"../../etc/passwd"}]`)
+	noMan := image(good())[:2]
+	bigMan := image(good())
+	bigMan[2].body = bytes.Repeat([]byte(" "), 8000)
+	cases := map[string][]byte{
+		"not gzip":           []byte("plain"),
+		"too many entries":   archive(t, append(many, image(good())...)),
+		"decompression bomb": archive(t, bomb),
+		"duplicate manifest": archive(t, dup),
+		"two images":         archive(t, twoImages),
+		"config by path":     archive(t, wrongCfg),
+		"no manifest":        archive(t, noMan),
+		"oversized manifest": archive(t, bigMan),
+		"truncated":          archive(t, image(good()))[:60],
+	}
+	for name, b := range cases {
+		if _, err := ScanArchive(bytes.NewReader(b), lim); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestScanIgnoresSymlinksAndOddNames(t *testing.T) {
+	e := append(image(good()), ent{name: "../../etc/shadow", typ: tar.TypeSymlink}, ent{name: "/abs/path", body: []byte("x")})
+	got, err := ScanArchive(bytes.NewReader(archive(t, e)), DefaultLimits)
+	if err != nil || got["union.label"] != "tasks" {
+		t.Fatalf("%v %v", got, err)
+	}
+}

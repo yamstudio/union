@@ -1,0 +1,186 @@
+// Package helper is the privileged half of the deploy service: it turns a validated job into host changes through a narrow System
+// interface. Nothing a caller sends reaches a shell; the label, user and paths come from the validated image descriptor.
+package helper
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+
+	"union.invalid/deploy/internal/blob"
+	"union.invalid/deploy/internal/descriptor"
+	"union.invalid/deploy/internal/jobs"
+	"union.invalid/deploy/internal/request"
+	"union.invalid/deploy/internal/state"
+)
+
+// System is every host change the helper can make. The real implementation runs fixed argument lists as the namespace user (or the
+// postgres user); tests use a fake that records calls.
+type System interface {
+	EnsureUser(ctx context.Context, label string) error
+	EnsureDatabase(ctx context.Context, label string) error
+	Dump(ctx context.Context, label string) error
+	Load(ctx context.Context, label, archive string) (image string, err error)
+	Migrate(ctx context.Context, label, image string, d descriptor.Descriptor, env map[string]string) error
+	Start(ctx context.Context, label, image string, d descriptor.Descriptor, env map[string]string) error
+	Probe(ctx context.Context, label string, d descriptor.Descriptor) error
+	Stop(ctx context.Context, label string) error
+	WriteEdge(ctx context.Context, label string, d descriptor.Descriptor) error
+}
+
+// Config holds platform limits.
+type Config struct {
+	Blob         *blob.Client
+	WorkDir      string // downloads land here and are removed after the job
+	MaxMemoryMiB int
+	Scan         descriptor.Limits
+}
+
+// Helper implements api.Helper.
+type Helper struct {
+	Cfg   Config
+	Sys   System
+	State *state.Table
+
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
+}
+
+func (h *Helper) lock(ns string) *sync.Mutex {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.locks == nil {
+		h.locks = map[string]*sync.Mutex{}
+	}
+	if h.locks[ns] == nil {
+		h.locks[ns] = &sync.Mutex{}
+	}
+	return h.locks[ns]
+}
+
+// Run executes one job. A non-nil error ends the job as failed; progress(RolledBack) means the previous version is running again.
+func (h *Helper) Run(ctx context.Context, j jobs.Job, progress func(jobs.State, string)) error {
+	l := h.lock(j.NS)
+	l.Lock() // the API allows one job per namespace, but the helper does not rely on it
+	defer l.Unlock()
+	if j.Rollback {
+		return h.rollback(ctx, j, progress)
+	}
+	return h.deploy(ctx, j, progress)
+}
+
+func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.State, string)) error {
+	if err := request.Validate(j.Request, j.NS); err != nil {
+		return err
+	}
+	progress(jobs.Loading, "")
+	path, err := h.Cfg.Blob.Download(ctx, j.Request.Blob, j.Request.SHA256, h.Cfg.WorkDir)
+	if err != nil {
+		return fmt.Errorf("download: %w", err)
+	}
+	defer os.Remove(path)
+	d, err := h.describe(path)
+	if err != nil {
+		return err
+	}
+	// The label is claimed only after the archive proved to be a valid image of this shape, and before any user exists.
+	if err := h.State.Bind(j.NS, d.Label); err != nil {
+		return fmt.Errorf("bind label: %w", err)
+	}
+	if err := h.Sys.EnsureUser(ctx, d.Label); err != nil {
+		return fmt.Errorf("user: %w", err)
+	}
+	if d.Database == "postgres" {
+		if err := h.Sys.EnsureDatabase(ctx, d.Label); err != nil {
+			return fmt.Errorf("database: %w", err)
+		}
+	}
+	image, err := h.Sys.Load(ctx, d.Label, path)
+	if err != nil {
+		return fmt.Errorf("load: %w", err)
+	}
+	rec, _, err := h.State.Load(j.NS)
+	if err != nil {
+		return err
+	}
+	if d.Database == "postgres" {
+		progress(jobs.Migrating, "")
+		if err := h.Sys.Dump(ctx, d.Label); err != nil {
+			return fmt.Errorf("dump: %w", err)
+		}
+		if d.Migrate != "" {
+			if err := h.Sys.Migrate(ctx, d.Label, image, d, j.Request.Env); err != nil {
+				return fmt.Errorf("migrate: %w", err) // nothing started yet: the previous version is still running
+			}
+		}
+	}
+	progress(jobs.Starting, "")
+	if err := h.switchTo(ctx, d, image, j.Request.Env); err != nil {
+		if rec.Current != "" {
+			if h.switchTo(ctx, rec.Desc, rec.Current, rec.Env) == nil {
+				progress(jobs.RolledBack, "previous version restored")
+				return nil
+			}
+			return err
+		}
+		_ = h.Sys.Stop(ctx, d.Label) // a first deployment that never became healthy must not keep running
+		return err
+	}
+	rec.Label, rec.Previous, rec.PrevEnv, rec.PrevDesc = d.Label, rec.Current, rec.Env, rec.Desc
+	rec.Current, rec.Env, rec.Desc = image, j.Request.Env, d
+	if err := h.State.Save(j.NS, rec); err != nil {
+		return fmt.Errorf("record: %w", err)
+	}
+	progress(jobs.Healthy, "")
+	return nil
+}
+
+// switchTo starts the image, waits for health, and only then points the edge at it.
+func (h *Helper) switchTo(ctx context.Context, d descriptor.Descriptor, image string, env map[string]string) error {
+	if err := h.Sys.Start(ctx, d.Label, image, d, env); err != nil {
+		return fmt.Errorf("start: %w", err)
+	}
+	if err := h.Sys.Probe(ctx, d.Label, d); err != nil {
+		return fmt.Errorf("health: %w", err)
+	}
+	if err := h.Sys.WriteEdge(ctx, d.Label, d); err != nil {
+		return fmt.Errorf("edge: %w", err)
+	}
+	return nil
+}
+
+func (h *Helper) rollback(ctx context.Context, j jobs.Job, progress func(jobs.State, string)) error {
+	rec, ok, err := h.State.Load(j.NS)
+	if err != nil || !ok || rec.Previous == "" {
+		return errors.New("nothing to roll back to")
+	}
+	progress(jobs.Starting, "")
+	if err := h.switchTo(ctx, rec.PrevDesc, rec.Previous, rec.PrevEnv); err != nil {
+		if h.switchTo(ctx, rec.Desc, rec.Current, rec.Env) == nil {
+			progress(jobs.RolledBack, "current version restored")
+			return nil
+		}
+		return err
+	}
+	rec.Current, rec.Previous, rec.Env, rec.PrevEnv, rec.Desc, rec.PrevDesc = rec.Previous, rec.Current, rec.PrevEnv, rec.Env, rec.PrevDesc, rec.Desc
+	if err := h.State.Save(j.NS, rec); err != nil {
+		return fmt.Errorf("record: %w", err)
+	}
+	progress(jobs.Healthy, "")
+	return nil
+}
+
+func (h *Helper) describe(archive string) (descriptor.Descriptor, error) {
+	f, err := os.Open(archive)
+	if err != nil {
+		return descriptor.Descriptor{}, err
+	}
+	defer f.Close()
+	labels, err := descriptor.ScanArchive(f, h.Cfg.Scan)
+	if err != nil {
+		return descriptor.Descriptor{}, err
+	}
+	return descriptor.FromLabels(labels, h.Cfg.MaxMemoryMiB)
+}

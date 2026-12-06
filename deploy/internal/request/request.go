@@ -66,24 +66,33 @@ func ParseDeployment(body io.Reader, oid string) (Deployment, error) {
 	if dec.More() {
 		return Deployment{}, bad("trailing data")
 	}
+	if err := Validate(d, oid); err != nil {
+		return Deployment{}, err
+	}
+	return d, nil
+}
+
+// Validate checks a deployment against the caller's oid. The privileged helper calls it again at its own boundary: it never trusts
+// that the parser ran.
+func Validate(d Deployment, oid string) error {
 	if !sha256RE.MatchString(d.SHA256) {
-		return Deployment{}, bad("sha256")
+		return bad("sha256")
 	}
 	if !blobRE.MatchString(d.Blob) || !strings.HasPrefix(d.Blob, oid+"/") {
-		return Deployment{}, bad("blob")
+		return bad("blob")
 	}
 	if !strings.Contains(d.Blob, d.SHA256) {
-		return Deployment{}, bad("blob name does not carry the sha256")
+		return bad("blob name does not carry the sha256")
 	}
 	if len(d.Env) > maxEnvEntries {
-		return Deployment{}, bad("env size")
+		return bad("env size")
 	}
 	for k, v := range d.Env {
 		if !envKeyRE.MatchString(k) || reservedEnv[k] || len(v) > maxEnvValue || !envValRE.MatchString(v) {
-			return Deployment{}, bad("env entry")
+			return bad("env entry")
 		}
 	}
-	return d, nil
+	return nil
 }
 
 // ValidLabel reports whether l is a claimable hostname label (grammar and not reserved).
