@@ -190,6 +190,21 @@ resource "azurerm_storage_container" "state_platform" {
   container_access_type = "private"
 }
 
+# The owner's own login reads and writes the Terraform state: a data-plane right that subscription ownership does not include. It is
+# limited to the two state containers, so the owner's login has no standing access to the images or the edge material.
+data "azurerm_client_config" "current" {}
+
+resource "azurerm_role_assignment" "operator_state" {
+  for_each = {
+    platform = azurerm_storage_container.state_platform.id
+    identity = azurerm_storage_container.state_identity.id
+  }
+
+  scope                = each.value
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+
 # Old image archives expire. The host keeps images in its own stores, but a rebuilt host fetches the current and previous archive of each
 # app from here again, so the retention must exceed the longest gap between deployments of any app (DESIGN.md, R18).
 resource "azurerm_storage_management_policy" "images" {
