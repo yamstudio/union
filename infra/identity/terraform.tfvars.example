@@ -6,3 +6,4 @@ images_container_id = "<platform output images_container_id>"
 edge_container_id   = "<platform output edge_container_id>"
 github_repository   = "<owner>/<repo>"
 # publish_environment = "release" # default
+# github_subject_repository = "<owner>@<owner id>/<repo>@<repo id>" # only if the repository presents immutable OIDC subjects
