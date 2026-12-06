@@ -587,4 +587,10 @@ expect "automatic reboot policy set" grep -q 'Automatic-Reboot "true"' /etc/apt/
 if [[ -f /var/run/reboot-required ]]; then log "info: a reboot is required (the night window handles it)"; fi
 
 if [[ $mode == apply ]]; then log "converge: $changes change(s)"; fi
+# healthd reads this: when verification last ran and whether it passed (world-readable, no content beyond a time and a verdict).
+if [[ $mode != print-edge-config ]]; then
+  install -d -m 0755 -o root -g root /var/lib/union
+  printf '%s %s\n' "$(date +%s)" "$( ((fails == 0)) && echo ok || echo failed)" > /var/lib/union/.verify.new
+  chmod 0644 /var/lib/union/.verify.new; mv -f /var/lib/union/.verify.new /var/lib/union/converge-verify
+fi
 ((fails == 0)) || die "verify failed ($fails)"

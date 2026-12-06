@@ -76,7 +76,7 @@ func main() {
 			WorkDir: *work, MaxMemoryMiB: *maxMem, Scan: descriptor.DefaultLimits,
 			MaxNamespaces: *maxNS, StoreCapMiB: *storeCap, DataCapMiB: *dataCap,
 		},
-		Sys: sys, State: st,
+		Sys: sys, State: st, Log: log,
 	}
 	l, err := ipc.Listen(*sock, *group)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 
+	"union.invalid/deploy/internal/audit"
 	"union.invalid/deploy/internal/request"
 )
 
@@ -54,16 +55,24 @@ func (h *Helper) reconcileOne(ctx context.Context, ns, label string) error {
 	if !request.ValidLabel(label) || rec.Label != label || rec.Desc.Label != label {
 		return errors.New("record does not match its label")
 	}
-	if err := h.Sys.EnsureUser(ctx, label); err != nil {
+	step := func(name string, err error) error {
+		e := audit.Entry{Event: audit.Reconcile, NS: ns, Step: name, SHA256: rec.CurSHA, Outcome: audit.OK}
+		if err != nil {
+			e.Outcome, e.Detail = audit.Failed, err.Error()
+		}
+		audit.Log(h.Log, e)
+		return err
+	}
+	if err := step("user", h.Sys.EnsureUser(ctx, label)); err != nil {
 		return fmt.Errorf("user: %w", err)
 	}
 	if rec.Desc.Database == "postgres" {
-		if err := h.Sys.EnsureDatabase(ctx, label); err != nil {
+		if err := step("database", h.Sys.EnsureDatabase(ctx, label)); err != nil {
 			return fmt.Errorf("database: %w", err)
 		}
 	}
 	loaded, err := h.ensureImage(ctx, ns, label, rec.Current, rec.CurBlob, rec.CurSHA)
-	if err != nil {
+	if step("image", err) != nil {
 		return fmt.Errorf("current image: %w", err)
 	}
 	var prevErr error
@@ -74,14 +83,14 @@ func (h *Helper) reconcileOne(ctx context.Context, ns, label string) error {
 		}
 	}
 	if loaded || !h.Sys.Active(ctx, label) {
-		if err := h.Sys.Start(ctx, label, rec.Current, rec.Desc, rec.Env); err != nil {
+		if err := step("start", h.Sys.Start(ctx, label, rec.Current, rec.Desc, rec.Env)); err != nil {
 			return fmt.Errorf("start: %w", err)
 		}
-		if err := h.Sys.Probe(ctx, label, rec.Desc); err != nil {
+		if err := step("probe", h.Sys.Probe(ctx, label, rec.Desc)); err != nil {
 			return fmt.Errorf("health: %w", err) // the edge is not pointed at an app that does not answer
 		}
 	}
-	if err := h.Sys.WriteEdge(ctx, label, rec.Desc); err != nil {
+	if err := step("edge", h.Sys.WriteEdge(ctx, label, rec.Desc)); err != nil {
 		return fmt.Errorf("edge: %w", err)
 	}
 	return prevErr

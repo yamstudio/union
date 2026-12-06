@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"union.invalid/deploy/internal/audit"
 	"union.invalid/deploy/internal/config"
 	"union.invalid/deploy/internal/health"
 	"union.invalid/deploy/internal/state"
@@ -72,6 +73,20 @@ func certDays(path string) func() (int, error) {
 	}
 }
 
+// recentFailures counts failed and refused audit events of the deploy service in the last quarter hour.
+func recentFailures(ctx context.Context) (int, error) {
+	c := exec.CommandContext(ctx, "journalctl", "-u", "union-deploy-api", "-u", "union-deploy-helper", "--since", "-15min", "-o", "cat", "--no-pager")
+	out, err := c.StdoutPipe()
+	if err != nil {
+		return 0, err
+	}
+	if err := c.Start(); err != nil {
+		return 0, err
+	}
+	n := audit.CountFailures(out)
+	return n, c.Wait()
+}
+
 func main() {
 	confPath := flag.String("config", "/etc/union/deploy.conf", "configuration file")
 	status := flag.String("status", "/run/union/health", "status file")
@@ -107,6 +122,11 @@ func main() {
 			return nil
 		}),
 	}
+	checks = append(checks,
+		health.RebootRequired("reboot", "/var/run/reboot-required", time.Now, 72*time.Hour),
+		health.ConvergeVerified("converge verification", "/var/lib/union/converge-verify", time.Now, 45*24*time.Hour),
+		health.FailureBurst("deploy failures", recentFailures, 10),
+	)
 	labels, err := st.Labels()
 	if err != nil {
 		log.Error("labels", "err", err.Error())
