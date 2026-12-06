@@ -11,13 +11,13 @@ import (
 )
 
 func good() map[string]string {
-	return map[string]string{"union.label": "tasks", "union.database": "postgres", "union.health-path": "/health", "union.memory": "512",
+	return map[string]string{"union.label": "web-a", "union.database": "postgres", "union.health-path": "/health", "union.memory": "512",
 		"union.migrate": "/app/migrate", "union.public-paths": "/icon.png,/manifest.webmanifest", "org.example.other": "ignored"}
 }
 
 func TestAcceptsAndClamps(t *testing.T) {
 	d, err := FromLabels(good(), 256)
-	if err != nil || d.Label != "tasks" || d.MemoryMiB != 256 || d.Database != "postgres" || len(d.PublicPaths) != 2 || d.Migrate != "/app/migrate" {
+	if err != nil || d.Label != "web-a" || d.MemoryMiB != 256 || d.Database != "postgres" || len(d.PublicPaths) != 2 || d.Migrate != "/app/migrate" {
 		t.Fatalf("%+v %v", d, err)
 	}
 	d, err = FromLabels(map[string]string{"union.label": "ab", "union.database": "none"}, 256)
@@ -99,7 +99,7 @@ func image(labels map[string]string) []ent {
 
 func TestScanReadsLabels(t *testing.T) {
 	got, err := ScanArchive(bytes.NewReader(archive(t, image(good()))), DefaultLimits)
-	if err != nil || got["union.label"] != "tasks" {
+	if err != nil || got["union.label"] != "web-a" {
 		t.Fatalf("%v %v", got, err)
 	}
 	// manifest before config also works
@@ -149,7 +149,7 @@ func TestScanRefusesHostileArchives(t *testing.T) {
 func TestScanIgnoresSymlinksAndOddNames(t *testing.T) {
 	e := append(image(good()), ent{name: "../../etc/shadow", typ: tar.TypeSymlink}, ent{name: "/abs/path", body: []byte("x")})
 	got, err := ScanArchive(bytes.NewReader(archive(t, e)), DefaultLimits)
-	if err != nil || got["union.label"] != "tasks" {
+	if err != nil || got["union.label"] != "web-a" {
 		t.Fatalf("%v %v", got, err)
 	}
 }
@@ -160,7 +160,7 @@ func FuzzScanArchive(f *testing.F) {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	cfg, _ := json.Marshal(map[string]any{"config": map[string]any{"Labels": map[string]string{"union.label": "tasks"}}})
+	cfg, _ := json.Marshal(map[string]any{"config": map[string]any{"Labels": map[string]string{"union.label": "web-a"}}})
 	man := []byte(`[{"Config":"` + strings.Repeat("0", 64) + `.json"}]`)
 	for _, e := range []struct {
 		n string
@@ -191,7 +191,7 @@ func FuzzScanArchive(f *testing.F) {
 }
 
 func FuzzFromLabels(f *testing.F) {
-	f.Add("tasks", "postgres", "/health", "512", "/app/migrate", "/icon.png")
+	f.Add("web-a", "postgres", "/health", "512", "/app/migrate", "/icon.png")
 	f.Add("../x", "mysql", "health", "-1", "migrate", "/etc/passwd")
 	f.Fuzz(func(t *testing.T, label, db, health, mem, migrate, public string) {
 		d, err := FromLabels(map[string]string{"union.label": label, "union.database": db, "union.health-path": health, "union.memory": mem,

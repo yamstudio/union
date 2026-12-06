@@ -230,19 +230,19 @@ func last(s []jobs.State) jobs.State {
 
 func TestFirstDeployOrderAndRecord(t *testing.T) {
 	r := newRig(t)
-	j := r.put(t, nsA, labels("tasks", "postgres"), "v1", "1")
+	j := r.put(t, nsA, labels("web-a", "postgres"), "v1", "1")
 	err, seen := r.run(j)
 	if err != nil || last(seen) != jobs.Healthy {
 		t.Fatalf("%v %v", err, seen)
 	}
 	got := r.sys.names()
 	img := r.sys.cur
-	want := "EnsureUser:tasks EnsureDatabase:tasks Load Dump Migrate:" + img + " Start:" + img + ":1 Probe:" + img + " WriteEdge:tasks Prune:" + img
+	want := "EnsureUser:web-a EnsureDatabase:web-a Load Dump Migrate:" + img + " Start:" + img + ":1 Probe:" + img + " WriteEdge:web-a Prune:" + img
 	if got != want {
 		t.Fatalf("\n got %s\nwant %s", got, want)
 	}
 	rec, ok, _ := r.h.State.Load(nsA)
-	if !ok || rec.Current != img || rec.Previous != "" || rec.Label != "tasks" {
+	if !ok || rec.Current != img || rec.Previous != "" || rec.Label != "web-a" {
 		t.Fatalf("%+v", rec)
 	}
 	if _, err := r.h.State.Labels(); err != nil {
@@ -252,7 +252,7 @@ func TestFirstDeployOrderAndRecord(t *testing.T) {
 
 func TestNothingHappensBeforeTheImageIsProvenValid(t *testing.T) {
 	r := newRig(t)
-	good := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
+	good := r.put(t, nsA, labels("web-a", "none"), "v1", "1")
 	badHash := good
 	badHash.Request.SHA256 = strings.Repeat("0", 64)
 	other := r.put(t, nsB, labels("budget", "none"), "v1", "1")
@@ -260,9 +260,9 @@ func TestNothingHappensBeforeTheImageIsProvenValid(t *testing.T) {
 	cases := map[string]jobs.Job{
 		"hash mismatch":          badHash,
 		"another namespace blob": other,
-		"unknown descriptor key": r.put(t, nsA, map[string]string{"union.label": "tasks", "union.database": "none", "union.privileged": "1"}, "v2", "1"),
+		"unknown descriptor key": r.put(t, nsA, map[string]string{"union.label": "web-a", "union.database": "none", "union.privileged": "1"}, "v2", "1"),
 		"reserved label":         r.put(t, nsA, labels("deploy", "none"), "v3", "1"),
-		"bad database":           r.put(t, nsA, labels("tasks", "mysql"), "v4", "1"),
+		"bad database":           r.put(t, nsA, labels("web-a", "mysql"), "v4", "1"),
 		"missing blob":           {ID: "x", NS: nsA, Request: request.Deployment{Blob: nsA + "/gone-" + strings.Repeat("a", 64) + ".tar.gz", SHA256: strings.Repeat("a", 64)}},
 	}
 	for name, j := range cases {
@@ -281,11 +281,11 @@ func TestNothingHappensBeforeTheImageIsProvenValid(t *testing.T) {
 
 func TestLabelTakenByAnotherNamespace(t *testing.T) {
 	r := newRig(t)
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1")); err != nil {
 		t.Fatal(err)
 	}
 	r.sys.reset()
-	err, _ := r.run(r.put(t, nsB, labels("tasks", "none"), "v1", "1"))
+	err, _ := r.run(r.put(t, nsB, labels("web-a", "none"), "v1", "1"))
 	if !errors.Is(err, state.ErrTaken) || r.sys.names() != "" {
 		t.Fatalf("%v / %s", err, r.sys.names())
 	}
@@ -298,7 +298,7 @@ func TestLabelTakenByAnotherNamespace(t *testing.T) {
 
 func TestNoDatabaseNoDump(t *testing.T) {
 	r := newRig(t)
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1")); err != nil {
 		t.Fatal(err)
 	}
 	if s := r.sys.names(); strings.Contains(s, "EnsureDatabase") || strings.Contains(s, "Dump") || strings.Contains(s, "Migrate") {
@@ -308,11 +308,11 @@ func TestNoDatabaseNoDump(t *testing.T) {
 
 func TestSecondDeployKeepsPreviousAndFailureRestoresIt(t *testing.T) {
 	r := newRig(t)
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "postgres"), "v1", "1")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "postgres"), "v1", "1")); err != nil {
 		t.Fatal(err)
 	}
 	old := r.sys.cur
-	j2 := r.put(t, nsA, labels("tasks", "postgres"), "v2", "2")
+	j2 := r.put(t, nsA, labels("web-a", "postgres"), "v2", "2")
 	if err, seen := r.run(j2); err != nil || last(seen) != jobs.Healthy {
 		t.Fatalf("%v %v", err, seen)
 	}
@@ -323,7 +323,7 @@ func TestSecondDeployKeepsPreviousAndFailureRestoresIt(t *testing.T) {
 	newImg := rec.Current
 
 	// A third deploy whose health check fails: the second version comes back with its own env, and the record is unchanged.
-	j3 := r.put(t, nsA, labels("tasks", "postgres"), "v3", "3")
+	j3 := r.put(t, nsA, labels("web-a", "postgres"), "v3", "3")
 	r.sys.fail["Probe:img-"+hex.EncodeToString(func() []byte { b := sha256.Sum256([]byte("blob-" + j3.Request.SHA256 + ".tar.gz")); return b[:3] }())] = errors.New("unhealthy")
 	r.sys.reset()
 	err, seen := r.run(j3)
@@ -342,7 +342,7 @@ func TestSecondDeployKeepsPreviousAndFailureRestoresIt(t *testing.T) {
 func TestFirstDeployFailureStopsAndKeepsNoRecordImage(t *testing.T) {
 	r := newRig(t)
 	r.sys.fail["Probe"] = errors.New("unhealthy")
-	err, seen := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1"))
+	err, seen := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1"))
 	if err == nil || last(seen) == jobs.RolledBack || !strings.Contains(r.sys.names(), "Stop") {
 		t.Fatalf("%v %v %s", err, seen, r.sys.names())
 	}
@@ -356,12 +356,12 @@ func TestFirstDeployFailureStopsAndKeepsNoRecordImage(t *testing.T) {
 
 func TestMigrationFailureNeverStartsTheNewImage(t *testing.T) {
 	r := newRig(t)
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "postgres"), "v1", "1")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "postgres"), "v1", "1")); err != nil {
 		t.Fatal(err)
 	}
 	r.sys.reset()
 	r.sys.fail["Migrate"] = errors.New("boom")
-	err, _ := r.run(r.put(t, nsA, labels("tasks", "postgres"), "v2", "2"))
+	err, _ := r.run(r.put(t, nsA, labels("web-a", "postgres"), "v2", "2"))
 	if err == nil || strings.Contains(r.sys.names(), "Start") || strings.Contains(r.sys.names(), "Stop") {
 		t.Fatalf("%v %s", err, r.sys.names())
 	}
@@ -373,9 +373,9 @@ func TestRollbackVerb(t *testing.T) {
 	if err, _ := r.run(rb); err == nil {
 		t.Fatal("rollback with no history accepted")
 	}
-	r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1"))
+	r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1"))
 	first := r.sys.cur
-	r.run(r.put(t, nsA, labels("tasks", "none"), "v2", "2"))
+	r.run(r.put(t, nsA, labels("web-a", "none"), "v2", "2"))
 	second := r.sys.cur
 	r.sys.reset()
 	err, seen := r.run(rb)
@@ -401,8 +401,8 @@ func TestRollbackVerb(t *testing.T) {
 func TestSameNamespaceIsSerialised(t *testing.T) {
 	r := newRig(t)
 	r.sys.slow = 30 * time.Millisecond
-	j1 := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
-	j2 := r.put(t, nsA, labels("tasks", "none"), "v2", "2")
+	j1 := r.put(t, nsA, labels("web-a", "none"), "v1", "1")
+	j2 := r.put(t, nsA, labels("web-a", "none"), "v2", "2")
 	var wg sync.WaitGroup
 	for _, j := range []jobs.Job{j1, j2} {
 		wg.Add(1)
@@ -416,7 +416,7 @@ func TestSameNamespaceIsSerialised(t *testing.T) {
 
 func TestDownloadsAreCleanedUp(t *testing.T) {
 	r := newRig(t)
-	r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1"))
+	r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1"))
 	bad := r.put(t, nsA, labels("deploy", "none"), "v2", "1")
 	r.run(bad)
 	if ents, _ := filepath.Glob(filepath.Join(r.h.Cfg.WorkDir, "*")); len(ents) != 0 {
@@ -430,7 +430,7 @@ func TestStatusReportsCurrentAndPreviousByHash(t *testing.T) {
 	if st, err := r.h.Status(ctx, nsA); err != nil || st.Current != nil || st.Running {
 		t.Fatalf("unknown namespace: %+v %v", st, err)
 	}
-	j1 := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
+	j1 := r.put(t, nsA, labels("web-a", "none"), "v1", "1")
 	if err, _ := r.run(j1); err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +438,7 @@ func TestStatusReportsCurrentAndPreviousByHash(t *testing.T) {
 	if err != nil || st.Current == nil || st.Current.SHA256 != j1.Request.SHA256 || st.Previous != nil || !st.Running {
 		t.Fatalf("after one deploy: %+v %v", st, err)
 	}
-	j2 := r.put(t, nsA, labels("tasks", "none"), "v2", "2")
+	j2 := r.put(t, nsA, labels("web-a", "none"), "v2", "2")
 	if err, _ := r.run(j2); err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestStatusReportsCurrentAndPreviousByHash(t *testing.T) {
 
 func TestAFailedStartHandsTheAppOutputToTheJobLog(t *testing.T) {
 	r := newRig(t)
-	j := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
+	j := r.put(t, nsA, labels("web-a", "none"), "v1", "1")
 	r.sys.fail["Start"] = errors.New("start failed")
 	var got []string
 	ctx := jobs.WithLog(context.Background(), func(s string) { got = append(got, s) })

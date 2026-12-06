@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -188,6 +189,10 @@ func run() int {
 		return 1
 	}
 	pass("image loaded")
+	if arch, err := r.podman(nil, "image", "inspect", "--format", "{{.Architecture}}", "--", image); err == nil && strings.TrimSpace(arch) != runtime.GOARCH {
+		failf("the image is %s but this machine is %s, so it cannot run here: use a runner of the image's architecture (the platform host is arm64), or qemu-user with binfmt", strings.TrimSpace(arch), runtime.GOARCH)
+		return 1
+	}
 	ca, err := sys.ContainerArgs(d.Label, image, d, ef)
 	if err != nil {
 		failf("the platform refuses this descriptor: %v", err)

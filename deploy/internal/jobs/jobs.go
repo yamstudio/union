@@ -59,6 +59,9 @@ type Version struct {
 // Status is what a namespace is running now. Running is false when the service is down. A version is absent when it is unknown (nothing
 // deployed yet, no previous version, or a record written before the hash was kept).
 type Status struct {
+	// Contract is the deploy API's contract version, so a pinned client can tell the host is compatible. It changes only when a
+	// client-visible request or answer changes incompatibly.
+	Contract int      `json:"contract"`
 	Current  *Version `json:"current,omitempty"`
 	Previous *Version `json:"previous,omitempty"`
 	Running  bool     `json:"running"`

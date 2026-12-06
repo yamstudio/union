@@ -84,14 +84,16 @@ Every refusal is an empty body with a bare status (401, 400, 404, 409, 429): the
 | `POST /v1/deployments` | 202 and `{"id","state"}`; 409 while one is running. |
 | `GET /v1/deployments/{id}` | `{"id","state","reason"}`, only for your own namespace. |
 | `GET /v1/deployments/{id}/log` | Plain text: the last lines of the migration and start output, and the app's journal tail when the new version failed to start. Printable ASCII, at most 16 KiB, only for your own namespace. |
-| `GET /v1/status` | `{"current":{"sha256"},"previous":{"sha256"},"running"}`. |
+| `GET /v1/status` | `{"contract":1,"current":{"sha256"},"previous":{"sha256"},"running"}`; `contract` is the API's contract version, which changes only on an incompatible change, so a pinned client can check it. |
 | `POST /v1/rollback` | 202 and a job id: swap to the previous version (no id, no body). A second call swaps back. |
+
+The job log (and the pipeline's copy of it) holds whatever the migration and the app printed. `deploy.sh` prints it into the caller's CI log on failure by default (`show-log: failure|always|never`); in a public repository that log is public.
 
 A deployment restarts the app in place, so it is briefly unavailable; there is no overlap of old and new.
 
 ## 8. Test before deploying
 
-`deploy/cmd/union-contract` runs an archive the way the platform will: the same descriptor validation, the exact container flags, a throwaway Postgres on a socket, the migration twice, then the app and its health path over `APP_SOCKET`. It needs rootless podman (and Go to build it):
+`deploy/cmd/union-contract` runs an archive the way the platform will: the same descriptor validation, the exact container flags, a throwaway Postgres on a socket, the migration twice, then the app and its health path over `APP_SOCKET`. It needs rootless podman (and Go to build it), and a machine of the image's architecture: the platform host is arm64, so an arm64 runner or qemu-user with binfmt is needed for an arm64 image, and the tool says so and stops when the architecture differs:
 
 ```
 cd deploy && go run ./cmd/union-contract [-env-file FILE] app.tar.gz
@@ -101,4 +103,4 @@ cd deploy && go run ./cmd/union-contract [-env-file FILE] app.tar.gz
 
 ## 9. Backups and recovery
 
-If the owner enabled offsite backup, every database is copied daily and can be restored by the owner (`RUNBOOK.md`). An app that cannot lose a day of data keeps its own export. A recreated deploy identity is a new namespace: keep `prevent_destroy` on it (`DESIGN.md` section 3.3).
+If the owner enabled offsite backup, every database is copied daily and can be restored by the owner (`RUNBOOK.md`). The restore runs as the app's own role, never as the superuser, so it fails on objects that need one (an extension that is not marked trusted): stay on trusted extensions. Importing external data is the app's own job (there is no way to feed a foreign dump to the restore). An app that cannot lose a day of data keeps its own export. A recreated deploy identity is a new namespace: keep `prevent_destroy` on it (`DESIGN.md` section 3.3). If it happened anyway, the owner's relabel procedure is in `RUNBOOK.md` ("Rebinding a label").

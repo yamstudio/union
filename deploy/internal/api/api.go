@@ -45,6 +45,9 @@ type Server struct {
 	BaseCtx    context.Context
 }
 
+// ContractVersion is reported by GET /v1/status (see docs/APP-CONTRACT.md).
+const ContractVersion = 1
+
 var idRE = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // Handler returns the routed handler. Unknown paths and methods are a bare 404.
@@ -198,6 +201,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		status(w, http.StatusServiceUnavailable)
 		return
 	}
+	st.Contract = ContractVersion
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(st)

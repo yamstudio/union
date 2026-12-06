@@ -57,7 +57,7 @@ run() { # run <args...>: run deploy.sh with the stand-in curl; sets out, returns
   : > $tmp/calls
   out=$(PATH=$tmp/bin:$PATH ACTIONS_ID_TOKEN_REQUEST_URL='https://ACTIONS.example/token?x=1' ACTIONS_ID_TOKEN_REQUEST_TOKEN=t \
     UNION_TENANT_ID=tenant-placeholder UNION_CLIENT_ID=app-placeholder UNION_API_AUDIENCE=api://example \
-    UNION_DEPLOY_URL=https://union.example.com UNION_IMAGES_URL=https://store.example.com/images UNION_TAG='v 1/2' UNION_WAIT_SECONDS=5 \
+    UNION_DEPLOY_URL=https://union.example.com UNION_IMAGES_URL=https://store.example.com/images UNION_TAG='v 1/2' UNION_WAIT_SECONDS=5 UNION_SHOW_LOG=${show:-failure} \
     bash $script "$@" 2>&1) 
 }
 check() { # check <pass|fail> <description> <command...>
@@ -84,7 +84,10 @@ print healthy > $tmp/state; print -rn $sha > $tmp/running
 check pass "a deployment that turns healthy and runs the uploaded archive succeeds" run deploy $tmp/app.tar.gz
 check pass "it uploaded under the identity's own prefix with one PUT" called "PUT https://store.example.com/images/$oid/v-1-2-$sha.tar.gz"
 check pass "it asked for the deployment with the blob and the hash" called "POST https://union.example.com/v1/deployments .*\"sha256\":\"$sha\""
-check pass "it printed the job log" has "migrate: ok"
+check fail "a healthy deployment prints no log by default (a public CI log stays clean)" has "migrate: ok"
+show=always run deploy $tmp/app.tar.gz
+check pass "show-log always prints the job log" has "migrate: ok"
+show=failure
 check fail "it never read or listed the container (only one blob call)" bash -c "[[ \$(grep -c store.example.com $tmp/calls) != 1 ]]"
 
 # the platform runs something else than what was built
@@ -96,7 +99,10 @@ print -rn $sha > $tmp/running
 # failures
 print failed > $tmp/state
 check fail "a failed deployment fails the job" run deploy $tmp/app.tar.gz
-check pass "the log is still printed" has "migrate: ok"
+check pass "the log is printed on failure" has "migrate: ok"
+show=never run deploy $tmp/app.tar.gz || true
+check fail "show-log never keeps the log out even on failure" has "migrate: ok"
+show=failure
 print rolled-back > $tmp/state
 check fail "a rolled-back deployment fails the job" run deploy $tmp/app.tar.gz
 print healthy > $tmp/state

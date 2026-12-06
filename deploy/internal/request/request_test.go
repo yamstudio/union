@@ -75,7 +75,7 @@ func TestRefuses(t *testing.T) {
 }
 
 func TestLabels(t *testing.T) {
-	for _, l := range []string{"tasks", "a1", "my-app", "a2345678901234567890123"} {
+	for _, l := range []string{"web-a", "a1", "my-app", "a2345678901234567890123"} {
 		if !ValidLabel(l) {
 			t.Errorf("%q refused", l)
 		}

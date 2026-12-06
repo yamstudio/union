@@ -13,6 +13,7 @@
 #   UNION_IMAGES_URL                  https URL of the images container (the platform's images_url output; needed by `deploy`)
 #   UNION_TAG                         the tag part of the blob name (default: the commit)
 #   UNION_ENV                         JSON object of environment variables for the app (default {})
+#   UNION_SHOW_LOG                    failure (default), always or never: print the job log (app and migration output) into this job's log
 #   UNION_WAIT_SECONDS                how long to wait for the deployment (default 900)
 set -euo pipefail
 
@@ -75,7 +76,8 @@ wait_job() {
     sleep 3
   done
   out=$(api "$tok" GET "/v1/deployments/$id/log")
-  if [[ ${out%%$'\n'*} == 200 && -n ${out#*$'\n'} ]]; then
+  show=${UNION_SHOW_LOG:-failure}
+  if [[ $show == always || ( $show == failure && $state != healthy ) ]] && [[ ${out%%$'\n'*} == 200 && -n ${out#*$'\n'} ]]; then
     echo "::group::output of the migration and the start"
     printf '%s\n' "${out#*$'\n'}"
     echo "::endgroup::"

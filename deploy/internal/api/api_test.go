@@ -319,7 +319,7 @@ func TestStatusReportsTheRunningVersions(t *testing.T) {
 	h := &fakeHelper{status: jobs.Status{Current: &jobs.Version{SHA256: sum}, Running: true}}
 	e := setup(t, h, nil)
 	code, out := e.do(t, "GET", "/v1/status", e.tok(t, oidA, nil), "")
-	if code != 200 || out != `{"current":{"sha256":"`+sum+`"},"running":true}`+"\n" {
+	if code != 200 || out != `{"contract":1,"current":{"sha256":"`+sum+`"},"running":true}`+"\n" {
 		t.Fatalf("%d %q", code, out)
 	}
 	if code, _ := e.do(t, "GET", "/v1/status", "", ""); code != 401 {

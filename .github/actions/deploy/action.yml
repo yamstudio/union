@@ -30,6 +30,11 @@ inputs:
   env:
     description: JSON object of environment variables for the app
     default: '{}'
+  show-log:
+    description: >
+      failure (default), always or never: print the job log (what the migration and the app printed) into this job's log. If the
+      repository is public, that output is public; set never unless the app prints nothing sensitive.
+    default: failure
   wait-seconds:
     description: How long to wait for the deployment
     default: '900'
@@ -53,6 +58,7 @@ runs:
         UNION_IMAGES_URL: ${{ inputs.images-url }}
         UNION_TAG: ${{ inputs.tag }}
         UNION_ENV: ${{ inputs.env }}
+        UNION_SHOW_LOG: ${{ inputs.show-log }}
         UNION_WAIT_SECONDS: ${{ inputs.wait-seconds }}
         COMMAND: ${{ inputs.command }}
         ARCHIVE: ${{ inputs.archive }}

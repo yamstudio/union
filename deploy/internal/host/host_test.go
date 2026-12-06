@@ -183,15 +183,15 @@ func TestEverythingRefusesBadLabelsBeforeRunningAnything(t *testing.T) {
 func TestNoCommandEverRunsThroughAShell(t *testing.T) {
 	s, fx, _ := newSys(t)
 	ctx := context.Background()
-	d := desc("tasks")
-	_ = s.EnsureUser(ctx, "tasks")
-	_ = s.EnsureDatabase(ctx, "tasks")
-	_ = s.Dump(ctx, "tasks")
-	_, _ = s.Load(ctx, "tasks", writeTemp(t, "x"))
-	_ = s.Migrate(ctx, "tasks", image, d, map[string]string{"APP_X": "1"})
-	_ = s.Start(ctx, "tasks", image, d, nil)
-	_ = s.Stop(ctx, "tasks")
-	_ = s.WriteEdge(ctx, "tasks", d)
+	d := desc("web-a")
+	_ = s.EnsureUser(ctx, "web-a")
+	_ = s.EnsureDatabase(ctx, "web-a")
+	_ = s.Dump(ctx, "web-a")
+	_, _ = s.Load(ctx, "web-a", writeTemp(t, "x"))
+	_ = s.Migrate(ctx, "web-a", image, d, map[string]string{"APP_X": "1"})
+	_ = s.Start(ctx, "web-a", image, d, nil)
+	_ = s.Stop(ctx, "web-a")
+	_ = s.WriteEdge(ctx, "web-a", d)
 	for _, c := range fx.calls {
 		f := strings.Fields(c)
 		for i, w := range f {
@@ -215,23 +215,23 @@ func writeTemp(t *testing.T, s string) string {
 func TestEnsureUserAllocatesStableUIDsAndSubIDs(t *testing.T) {
 	s, fx, cfg := newSys(t)
 	ctx := context.Background()
-	if err := s.EnsureUser(ctx, "tasks"); err != nil {
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.EnsureUser(ctx, "budget"); err != nil {
 		t.Fatal(err)
 	}
 	pw, _ := os.ReadFile(cfg.PasswdFile)
-	if !strings.Contains(string(pw), "tasks:x:20000:20000:") || !strings.Contains(string(pw), "budget:x:20001:20001:") {
+	if !strings.Contains(string(pw), "web-a:x:20000:20000:") || !strings.Contains(string(pw), "budget:x:20001:20001:") {
 		t.Fatalf("passwd: %s", pw)
 	}
 	su, _ := os.ReadFile(cfg.SubUIDFile)
-	if !strings.Contains(string(su), "tasks:1000000:65536") || !strings.Contains(string(su), "budget:1065536:65536") {
+	if !strings.Contains(string(su), "web-a:1000000:65536") || !strings.Contains(string(su), "budget:1065536:65536") {
 		t.Fatalf("subuid: %s", su)
 	}
 	// Idempotent: a second call neither creates nor re-adds anything.
 	n := len(fx.calls)
-	if err := s.EnsureUser(ctx, "tasks"); err != nil {
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range fx.calls[n:] {
@@ -240,8 +240,8 @@ func TestEnsureUserAllocatesStableUIDsAndSubIDs(t *testing.T) {
 		}
 	}
 	// The tmpfiles drop-in gives the socket directory to the namespace user and the edge group.
-	tf, _ := os.ReadFile(filepath.Join(cfg.TmpfilesDir, "union-tasks.conf"))
-	if !strings.Contains(string(tf), "2750 tasks union-edge") {
+	tf, _ := os.ReadFile(filepath.Join(cfg.TmpfilesDir, "union-web-a.conf"))
+	if !strings.Contains(string(tf), "2750 web-a union-edge") {
 		t.Fatalf("tmpfiles: %s", tf)
 	}
 	// A rebuilt OS disk (empty passwd, recorded uids kept) gives every label its old uid back, whatever order they return in.
@@ -297,11 +297,11 @@ func TestEnsureUserExhaustion(t *testing.T) {
 
 func TestEnsureDatabasePassesTheLabelAsAVariable(t *testing.T) {
 	s, fx, _ := newSys(t)
-	if err := s.EnsureDatabase(context.Background(), "tasks"); err != nil {
+	if err := s.EnsureDatabase(context.Background(), "web-a"); err != nil {
 		t.Fatal(err)
 	}
 	c := fx.calls[0]
-	if !strings.HasPrefix(c, "runuser -u postgres -- psql") || !strings.Contains(c, "-v label=tasks") {
+	if !strings.HasPrefix(c, "runuser -u postgres -- psql") || !strings.Contains(c, "-v label=web-a") {
 		t.Fatalf("call: %s", c)
 	}
 	sql := fx.stdins[c]
@@ -310,7 +310,7 @@ func TestEnsureDatabasePassesTheLabelAsAVariable(t *testing.T) {
 			t.Errorf("sql lacks %q", want)
 		}
 	}
-	if strings.Contains(sql, "tasks") {
+	if strings.Contains(sql, "web-a") {
 		t.Error("the label is spliced into the SQL text")
 	}
 }
@@ -319,11 +319,11 @@ func TestDumpKeepsTheNewestAndDropsFailures(t *testing.T) {
 	s, fx, cfg := newSys(t)
 	ctx := context.Background()
 	for i := 0; i < 5; i++ {
-		if err := s.Dump(ctx, "tasks"); err != nil {
+		if err := s.Dump(ctx, "web-a"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ents, _ := os.ReadDir(filepath.Join(cfg.DumpDir, "tasks"))
+	ents, _ := os.ReadDir(filepath.Join(cfg.DumpDir, "web-a"))
 	if len(ents) != cfg.KeepDumps {
 		t.Fatalf("kept %d dumps", len(ents))
 	}
@@ -331,13 +331,13 @@ func TestDumpKeepsTheNewestAndDropsFailures(t *testing.T) {
 	if fi.Mode().Perm() != 0o600 {
 		t.Errorf("dump mode %v", fi.Mode().Perm())
 	}
-	b, _ := os.ReadFile(filepath.Join(cfg.DumpDir, "tasks", ents[0].Name()))
+	b, _ := os.ReadFile(filepath.Join(cfg.DumpDir, "web-a", ents[0].Name()))
 	if string(b) != "DUMP" {
 		t.Errorf("dump content %q", b)
 	}
 	// pg_dump needs pg_roles, which is closed to app roles, so it runs as the superuser; --no-acl keeps the closed catalogs' ACLs out of
 	// the dump so that the restore, which runs as the role, can replay it.
-	if !fx.has("runuser -u postgres -- pg_dump --format=custom --no-password --no-acl --dbname tasks") {
+	if !fx.has("runuser -u postgres -- pg_dump --format=custom --no-password --no-acl --dbname web-a") {
 		t.Errorf("unexpected dump command: %v", fx.calls)
 	}
 	fx.failOn = func(c Cmd) error {
@@ -346,10 +346,10 @@ func TestDumpKeepsTheNewestAndDropsFailures(t *testing.T) {
 		}
 		return nil
 	}
-	if err := s.Dump(ctx, "tasks"); err == nil {
+	if err := s.Dump(ctx, "web-a"); err == nil {
 		t.Fatal("a failed dump succeeded")
 	}
-	after, _ := os.ReadDir(filepath.Join(cfg.DumpDir, "tasks"))
+	after, _ := os.ReadDir(filepath.Join(cfg.DumpDir, "web-a"))
 	if len(after) != cfg.KeepDumps {
 		t.Fatalf("a failed dump left a file, or pruned: %d", len(after))
 	}
@@ -357,10 +357,10 @@ func TestDumpKeepsTheNewestAndDropsFailures(t *testing.T) {
 
 func TestLoadReturnsTheImageIDAndFeedsTheArchiveOnStdin(t *testing.T) {
 	s, fx, _ := newSys(t)
-	if err := s.EnsureUser(context.Background(), "tasks"); err != nil {
+	if err := s.EnsureUser(context.Background(), "web-a"); err != nil {
 		t.Fatal(err)
 	}
-	id, err := s.Load(context.Background(), "tasks", writeTemp(t, "archive-bytes"))
+	id, err := s.Load(context.Background(), "web-a", writeTemp(t, "archive-bytes"))
 	if err != nil || id != image {
 		t.Fatalf("id %q err %v", id, err)
 	}
@@ -373,14 +373,14 @@ func TestLoadReturnsTheImageIDAndFeedsTheArchiveOnStdin(t *testing.T) {
 	if fx.stdins[loadLine] != "archive-bytes" || strings.Contains(loadLine, "a.tar.gz") {
 		t.Fatalf("the archive must arrive on stdin, not by path: %q", loadLine)
 	}
-	if !strings.Contains(loadLine, "runuser -u tasks -- env XDG_RUNTIME_DIR=") {
+	if !strings.Contains(loadLine, "runuser -u web-a -- env XDG_RUNTIME_DIR=") {
 		t.Fatalf("load must run as the namespace user: %s", loadLine)
 	}
 }
 
 func TestLoadRefusesStrangeOutput(t *testing.T) {
 	s, fx, _ := newSys(t)
-	s.EnsureUser(context.Background(), "tasks")
+	s.EnsureUser(context.Background(), "web-a")
 	for _, out := range []string{"", "Loaded image: -rf", "Loaded image: a b", "Loaded image: $(x)"} {
 		out := out
 		fx.failOn = nil
@@ -390,7 +390,7 @@ func TestLoadRefusesStrangeOutput(t *testing.T) {
 			}
 			return nil, nil
 		})
-		if _, err := s.Load(context.Background(), "tasks", writeTemp(t, "x")); err == nil {
+		if _, err := s.Load(context.Background(), "web-a", writeTemp(t, "x")); err == nil {
 			t.Errorf("accepted %q", out)
 		}
 	}
@@ -402,7 +402,7 @@ func TestLoadRefusesStrangeOutput(t *testing.T) {
 		}
 		return []byte("not-an-id"), nil
 	})
-	if _, err := s.Load(context.Background(), "tasks", writeTemp(t, "x")); err == nil {
+	if _, err := s.Load(context.Background(), "web-a", writeTemp(t, "x")); err == nil {
 		t.Error("accepted a bad image id")
 	}
 }
@@ -414,25 +414,25 @@ func (f execFunc) Run(_ context.Context, c Cmd) ([]byte, error) { return f(c) }
 func TestUnitIsHardenedAndBuiltFromValidatedValuesOnly(t *testing.T) {
 	s, fx, cfg := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
-	d := desc("tasks")
+	s.EnsureUser(ctx, "web-a")
+	d := desc("web-a")
 	d.MemoryMiB = 192
-	if err := s.Start(ctx, "tasks", image, d, map[string]string{"APP_TENANT": "t-1", "ASPNETCORE_ENVIRONMENT": "Production"}); err != nil {
+	if err := s.Start(ctx, "web-a", image, d, map[string]string{"APP_TENANT": "t-1", "ASPNETCORE_ENVIRONMENT": "Production"}); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(filepath.Join(cfg.UnitDir, "union-tasks.service"))
+	b, err := os.ReadFile(filepath.Join(cfg.UnitDir, "union-web-a.service"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	u := string(b)
-	if !strings.Contains(u, "\nConditionUser=tasks\n") {
+	if !strings.Contains(u, "\nConditionUser=web-a\n") {
 		t.Errorf("the unit is not pinned to its own user's manager\n%s", u)
 	}
 	for _, want := range []string{
 		"--read-only", "--cap-drop=all", "--security-opt=no-new-privileges", "--userns=keep-id", "--umask=0007",
-		"--memory=192m", "--memory-swap=192m", "--pids-limit=256", "--env-file=" + filepath.Join(cfg.ConfDir, "tasks.env"),
-		"--volume=" + filepath.Join(cfg.AppsDir, "tasks") + ":/data:rw", "--volume=" + filepath.Join(cfg.RunDir, "tasks") + ":/run/app:rw",
-		"--volume=" + cfg.PGSocketDir + ":" + cfg.PGSocketDir + ":ro", "--env=APP_SOCKET=/run/app/app.sock", "--env=PGUSER=tasks", "Restart=on-failure", " " + image + "\n",
+		"--memory=192m", "--memory-swap=192m", "--pids-limit=256", "--env-file=" + filepath.Join(cfg.ConfDir, "web-a.env"),
+		"--volume=" + filepath.Join(cfg.AppsDir, "web-a") + ":/data:rw", "--volume=" + filepath.Join(cfg.RunDir, "web-a") + ":/run/app:rw",
+		"--volume=" + cfg.PGSocketDir + ":" + cfg.PGSocketDir + ":ro", "--env=APP_SOCKET=/run/app/app.sock", "--env=PGUSER=web-a", "Restart=on-failure", " " + image + "\n",
 	} {
 		if strings.HasPrefix(want, "--") {
 			// a flag must be a whole argument: "--read-only-off" is not "--read-only"
@@ -451,17 +451,17 @@ func TestUnitIsHardenedAndBuiltFromValidatedValuesOnly(t *testing.T) {
 	if strings.Count(u, "ExecStart=") != 1 || strings.Contains(u, "ExecStartPre") {
 		t.Error("unit has more than one command")
 	}
-	if len(fx.chowns) == 0 || fx.chowns[0] != "tasks.env 0 20000" {
+	if len(fx.chowns) == 0 || fx.chowns[0] != "web-a.env 0 20000" {
 		t.Errorf("env file ownership: %v", fx.chowns)
 	}
-	env, _ := os.ReadFile(filepath.Join(cfg.ConfDir, "tasks.env"))
+	env, _ := os.ReadFile(filepath.Join(cfg.ConfDir, "web-a.env"))
 	if string(env) != "APP_TENANT=t-1\nASPNETCORE_ENVIRONMENT=Production\n" {
 		t.Errorf("env file: %q", env)
 	}
-	if fi, _ := os.Stat(filepath.Join(cfg.ConfDir, "tasks.env")); fi.Mode().Perm() != 0o640 {
+	if fi, _ := os.Stat(filepath.Join(cfg.ConfDir, "web-a.env")); fi.Mode().Perm() != 0o640 {
 		t.Errorf("env mode %v", fi.Mode().Perm())
 	}
-	if _, err := os.Lstat(filepath.Join(cfg.UnitDir, "default.target.wants", "union-tasks.service")); err != nil {
+	if _, err := os.Lstat(filepath.Join(cfg.UnitDir, "default.target.wants", "union-web-a.service")); err != nil {
 		t.Errorf("not enabled: %v", err)
 	}
 }
@@ -469,7 +469,7 @@ func TestUnitIsHardenedAndBuiltFromValidatedValuesOnly(t *testing.T) {
 func TestStartRefusesAnythingNotValidated(t *testing.T) {
 	s, fx, cfg := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
+	s.EnsureUser(ctx, "web-a")
 	n := len(fx.calls)
 	bad := map[string]func(*descriptor.Descriptor, *string, map[string]string){
 		"image name":      func(d *descriptor.Descriptor, i *string, e map[string]string) { *i = "localhost/app:v1" },
@@ -485,16 +485,16 @@ func TestStartRefusesAnythingNotValidated(t *testing.T) {
 		"env nonascii":    func(d *descriptor.Descriptor, i *string, e map[string]string) { e["APP_X"] = "é" },
 	}
 	for name, mut := range bad {
-		d, i, e := desc("tasks"), image, map[string]string{}
+		d, i, e := desc("web-a"), image, map[string]string{}
 		mut(&d, &i, e)
-		if err := s.Start(ctx, "tasks", i, d, e); err == nil {
+		if err := s.Start(ctx, "web-a", i, d, e); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
-		if err := s.Migrate(ctx, "tasks", i, d, e); err == nil {
+		if err := s.Migrate(ctx, "web-a", i, d, e); err == nil {
 			t.Errorf("%s: migrate accepted", name)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(cfg.UnitDir, "union-tasks.service")); err == nil {
+	if _, err := os.Stat(filepath.Join(cfg.UnitDir, "union-web-a.service")); err == nil {
 		t.Error("a unit was written for refused input")
 	}
 	for _, c := range fx.calls[n:] {
@@ -507,14 +507,14 @@ func TestStartRefusesAnythingNotValidated(t *testing.T) {
 func TestMigrateRunsWithNoNetworkAsTheNamespaceUser(t *testing.T) {
 	s, fx, _ := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
-	if err := s.Migrate(ctx, "tasks", image, desc("tasks"), map[string]string{"APP_FAIL_MIGRATE": "1"}); err != nil {
+	s.EnsureUser(ctx, "web-a")
+	if err := s.Migrate(ctx, "web-a", image, desc("web-a"), map[string]string{"APP_FAIL_MIGRATE": "1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(s.cfg.ConfDir, "tasks.env")); err == nil {
+	if _, err := os.Stat(filepath.Join(s.cfg.ConfDir, "web-a.env")); err == nil {
 		t.Error("a migration wrote the running app's environment file")
 	}
-	if b, _ := os.ReadFile(filepath.Join(s.cfg.ConfDir, "tasks.migrate.env")); string(b) != "APP_FAIL_MIGRATE=1\n" {
+	if b, _ := os.ReadFile(filepath.Join(s.cfg.ConfDir, "web-a.migrate.env")); string(b) != "APP_FAIL_MIGRATE=1\n" {
 		t.Errorf("migrate env: %q", b)
 	}
 	var c string
@@ -523,14 +523,14 @@ func TestMigrateRunsWithNoNetworkAsTheNamespaceUser(t *testing.T) {
 			c = x
 		}
 	}
-	for _, want := range []string{"runuser -u tasks --", "--network=none", "--read-only", "--cap-drop=all", "--entrypoint=/app/migrate", "--env-file=" + filepath.Join(s.cfg.ConfDir, "tasks.migrate.env"), "--memory=256m", " " + image} {
+	for _, want := range []string{"runuser -u web-a --", "--network=none", "--read-only", "--cap-drop=all", "--entrypoint=/app/migrate", "--env-file=" + filepath.Join(s.cfg.ConfDir, "web-a.migrate.env"), "--memory=256m", " " + image} {
 		if !strings.Contains(c, want) {
 			t.Errorf("migrate call lacks %q: %s", want, c)
 		}
 	}
-	d := desc("tasks")
+	d := desc("web-a")
 	d.Migrate = ""
-	if err := s.Migrate(ctx, "tasks", image, d, nil); err == nil {
+	if err := s.Migrate(ctx, "web-a", image, d, nil); err == nil {
 		t.Error("migrate without a path")
 	}
 }
@@ -538,15 +538,15 @@ func TestMigrateRunsWithNoNetworkAsTheNamespaceUser(t *testing.T) {
 func TestStopDisablesAtBoot(t *testing.T) {
 	s, _, cfg := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
-	s.Start(ctx, "tasks", image, desc("tasks"), nil)
-	if err := s.Stop(ctx, "tasks"); err != nil {
+	s.EnsureUser(ctx, "web-a")
+	s.Start(ctx, "web-a", image, desc("web-a"), nil)
+	if err := s.Stop(ctx, "web-a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(cfg.UnitDir, "default.target.wants", "union-tasks.service")); err == nil {
+	if _, err := os.Lstat(filepath.Join(cfg.UnitDir, "default.target.wants", "union-web-a.service")); err == nil {
 		t.Error("still enabled")
 	}
-	if err := s.Stop(ctx, "tasks"); err != nil {
+	if err := s.Stop(ctx, "web-a"); err != nil {
 		t.Errorf("stopping twice: %v", err)
 	}
 }
@@ -566,10 +566,10 @@ func serveSocket(t *testing.T, cfg Config, label string, h http.HandlerFunc) {
 
 func TestProbe(t *testing.T) {
 	s, _, cfg := newSys(t)
-	s.EnsureUser(context.Background(), "tasks")
+	s.EnsureUser(context.Background(), "web-a")
 	var host, proto atomicStr
 	status := 200
-	serveSocket(t, cfg, "tasks", func(w http.ResponseWriter, r *http.Request) {
+	serveSocket(t, cfg, "web-a", func(w http.ResponseWriter, r *http.Request) {
 		host.set(r.Host)
 		proto.set(r.Header.Get("X-Forwarded-Proto"))
 		if r.URL.Path == "/signin" {
@@ -585,22 +585,22 @@ func TestProbe(t *testing.T) {
 		}
 		w.WriteHeader(status)
 	})
-	if err := s.Probe(context.Background(), "tasks", desc("tasks")); err != nil {
+	if err := s.Probe(context.Background(), "web-a", desc("web-a")); err != nil {
 		t.Fatal(err)
 	}
-	if host.get() != "tasks.example.com" || proto.get() != "https" {
+	if host.get() != "web-a.example.com" || proto.get() != "https" {
 		t.Errorf("probe sent host %q proto %q", host.get(), proto.get())
 	}
 	status = 500
 	start := time.Now()
-	if err := s.Probe(context.Background(), "tasks", desc("tasks")); err == nil {
+	if err := s.Probe(context.Background(), "web-a", desc("web-a")); err == nil {
 		t.Fatal("500 passed")
 	}
 	if time.Since(start) < time.Second {
 		t.Error("gave up before the timeout")
 	}
 	status = 302
-	if err := s.Probe(context.Background(), "tasks", desc("tasks")); err == nil {
+	if err := s.Probe(context.Background(), "web-a", desc("web-a")); err == nil {
 		t.Fatal("a sign-in redirect counted as healthy")
 	}
 	if err := s.Probe(context.Background(), "gone", desc("gone")); err == nil {
@@ -619,14 +619,14 @@ func (a *atomicStr) get() string  { a.mu.Lock(); defer a.mu.Unlock(); return a.v
 func TestWriteEdgeValidatesBeforeReloadAndRestores(t *testing.T) {
 	s, fx, cfg := newSys(t)
 	ctx := context.Background()
-	d := desc("tasks")
-	path := filepath.Join(cfg.EdgeDir, "tasks.conf")
-	if err := s.WriteEdge(ctx, "tasks", d); err != nil {
+	d := desc("web-a")
+	path := filepath.Join(cfg.EdgeDir, "web-a.conf")
+	if err := s.WriteEdge(ctx, "web-a", d); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(path)
 	blk := string(b)
-	for _, want := range []string{"server_name tasks.example.com;", "$ssl_client_verify != SUCCESS", "return 444", "proxy_pass http://unix:" + filepath.Join(cfg.RunDir, "tasks", "app.sock") + ";", "proxy_set_header Host $host;"} {
+	for _, want := range []string{"server_name web-a.example.com;", "$ssl_client_verify != SUCCESS", "return 444", "proxy_pass http://unix:" + filepath.Join(cfg.RunDir, "web-a", "app.sock") + ";", "proxy_set_header Host $host;"} {
 		if !strings.Contains(blk, want) {
 			t.Errorf("block lacks %q\n%s", want, blk)
 		}
@@ -646,7 +646,7 @@ func TestWriteEdgeValidatesBeforeReloadAndRestores(t *testing.T) {
 	}
 	// Unchanged: no second test, no second reload.
 	n := len(fx.calls)
-	if err := s.WriteEdge(ctx, "tasks", d); err != nil || len(fx.calls) != n {
+	if err := s.WriteEdge(ctx, "web-a", d); err != nil || len(fx.calls) != n {
 		t.Errorf("repeat acted: %v %v", err, fx.calls[n:])
 	}
 	// A failing test restores the previous block and never reloads.
@@ -657,10 +657,10 @@ func TestWriteEdgeValidatesBeforeReloadAndRestores(t *testing.T) {
 		return nil
 	}
 	d2 := d
-	d2.Label = "tasks"
+	d2.Label = "web-a"
 	os.WriteFile(path, []byte("# old block\n"), 0o644)
 	n = len(fx.calls)
-	if err := s.WriteEdge(ctx, "tasks", d); err == nil {
+	if err := s.WriteEdge(ctx, "web-a", d); err == nil {
 		t.Fatal("invalid config accepted")
 	}
 	if b, _ := os.ReadFile(path); string(b) != "# old block\n" {
@@ -686,7 +686,7 @@ func TestWriteEdgeValidatesBeforeReloadAndRestores(t *testing.T) {
 		return nil
 	}
 	n = len(fx.calls)
-	if err := s.WriteEdge(ctx, "tasks", d); err == nil {
+	if err := s.WriteEdge(ctx, "web-a", d); err == nil {
 		t.Fatal("reload failure accepted")
 	}
 	if b, _ := os.ReadFile(path); string(b) != "# old block\n" {
@@ -705,13 +705,13 @@ func TestWriteEdgeValidatesBeforeReloadAndRestores(t *testing.T) {
 
 func TestWriteEdgeBlockHasNothingFromTheCaller(t *testing.T) {
 	s, _, cfg := newSys(t)
-	d := desc("tasks")
+	d := desc("web-a")
 	d.PublicPaths = []string{"/icon.png"}
 	d.HealthPath = "/h"
-	if err := s.WriteEdge(context.Background(), "tasks", d); err != nil {
+	if err := s.WriteEdge(context.Background(), "web-a", d); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := os.ReadFile(filepath.Join(cfg.EdgeDir, "tasks.conf"))
+	b, _ := os.ReadFile(filepath.Join(cfg.EdgeDir, "web-a.conf"))
 	if strings.Contains(string(b), "icon") || strings.Contains(string(b), "/h") {
 		t.Errorf("descriptor text reached the edge block:\n%s", b)
 	}
@@ -720,28 +720,28 @@ func TestWriteEdgeBlockHasNothingFromTheCaller(t *testing.T) {
 func TestHasImageAndActiveAskTheNamespaceUsersOwnManager(t *testing.T) {
 	s, fx, _ := newSys(t)
 	ctx := context.Background()
-	if s.HasImage(ctx, "tasks", image) || s.Active(ctx, "tasks") {
+	if s.HasImage(ctx, "web-a", image) || s.Active(ctx, "web-a") {
 		t.Fatal("answered yes for a user that does not exist")
 	}
 	if len(fx.calls) != 0 {
 		t.Fatalf("commands ran without a user: %v", fx.calls)
 	}
-	if err := s.EnsureUser(ctx, "tasks"); err != nil {
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
 		t.Fatal(err)
 	}
 	fx.calls = nil
-	if !s.HasImage(ctx, "tasks", image) || !s.Active(ctx, "tasks") {
+	if !s.HasImage(ctx, "web-a", image) || !s.Active(ctx, "web-a") {
 		t.Fatal("no")
 	}
 	joined := strings.Join(fx.calls, "\n")
-	for _, want := range []string{"runuser -u tasks -- env", "podman image exists -- " + image, "systemctl --user is-active --quiet -- union-tasks.service"} {
+	for _, want := range []string{"runuser -u web-a -- env", "podman image exists -- " + image, "systemctl --user is-active --quiet -- union-web-a.service"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing %q in\n%s", want, joined)
 		}
 	}
 	// a failing command means "no", never a panic or a yes
 	fx.failOn = func(Cmd) error { return fmt.Errorf("exit 1") }
-	if s.HasImage(ctx, "tasks", image) || s.Active(ctx, "tasks") {
+	if s.HasImage(ctx, "web-a", image) || s.Active(ctx, "web-a") {
 		t.Fatal("a failure counted as present")
 	}
 }
@@ -749,10 +749,10 @@ func TestHasImageAndActiveAskTheNamespaceUsersOwnManager(t *testing.T) {
 func TestHasImageRefusesNamesAndNonIDs(t *testing.T) {
 	s, fx, _ := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
+	s.EnsureUser(ctx, "web-a")
 	fx.calls = nil
 	for _, img := range []string{"", "latest", "localhost/app:v1", "sha256:" + image, image[:63], "--all"} {
-		if s.HasImage(ctx, "tasks", img) {
+		if s.HasImage(ctx, "web-a", img) {
 			t.Errorf("%q accepted", img)
 		}
 	}
@@ -764,7 +764,7 @@ func TestHasImageRefusesNamesAndNonIDs(t *testing.T) {
 func TestUsageSumsRegularFilesAndNeverFollowsLinks(t *testing.T) {
 	s, _, cfg := newSys(t)
 	ctx := context.Background()
-	st := filepath.Join(cfg.HomeRoot, "tasks", ".local", "share", "containers")
+	st := filepath.Join(cfg.HomeRoot, "web-a", ".local", "share", "containers")
 	os.MkdirAll(filepath.Join(st, "a", "b"), 0o755)
 	os.WriteFile(filepath.Join(st, "a", "b", "f"), make([]byte, 1000), 0o644)
 	os.WriteFile(filepath.Join(st, "g"), make([]byte, 24), 0o644)
@@ -772,9 +772,9 @@ func TestUsageSumsRegularFilesAndNeverFollowsLinks(t *testing.T) {
 	os.WriteFile(big, make([]byte, 1<<20), 0o644)
 	os.Symlink(big, filepath.Join(st, "link"))
 	os.Symlink(filepath.Dir(big), filepath.Join(st, "dirlink"))
-	os.MkdirAll(filepath.Join(cfg.AppsDir, "tasks"), 0o755)
-	os.WriteFile(filepath.Join(cfg.AppsDir, "tasks", "d"), make([]byte, 77), 0o644)
-	store, data, err := s.Usage(ctx, "tasks")
+	os.MkdirAll(filepath.Join(cfg.AppsDir, "web-a"), 0o755)
+	os.WriteFile(filepath.Join(cfg.AppsDir, "web-a", "d"), make([]byte, 77), 0o644)
+	store, data, err := s.Usage(ctx, "web-a")
 	if err != nil || store != 1024 || data != 77 {
 		t.Fatalf("%d %d %v", store, data, err)
 	}
@@ -789,13 +789,13 @@ func TestUsageSumsRegularFilesAndNeverFollowsLinks(t *testing.T) {
 func TestPruneRemovesEverythingButTheKeptImagesAndNeverForces(t *testing.T) {
 	s, fx, _ := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
+	s.EnsureUser(ctx, "web-a")
 	keep := strings.Repeat("ab", 32)
 	old := strings.Repeat("cd", 32)
 	fx.failOn = nil
 	fx.listing = "sha256:" + keep + "\n" + old + "\nnot-an-id\n"
 	fx.calls = nil
-	if err := s.Prune(ctx, "tasks", []string{keep}); err != nil {
+	if err := s.Prune(ctx, "web-a", []string{keep}); err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(fx.calls, "\n")
@@ -805,7 +805,7 @@ func TestPruneRemovesEverythingButTheKeptImagesAndNeverForces(t *testing.T) {
 	if strings.Contains(joined, "rmi --force") || strings.Contains(joined, "rmi -f") {
 		t.Fatalf("an image was forced out: %s", joined)
 	}
-	if err := s.Prune(ctx, "tasks", []string{"latest"}); err == nil {
+	if err := s.Prune(ctx, "web-a", []string{"latest"}); err == nil {
 		t.Fatal("a non-id keep entry accepted")
 	}
 	if err := s.Prune(ctx, "Bad;x", nil); err == nil {
@@ -818,28 +818,28 @@ func TestEnsureUserRefusesInconsistentRecords(t *testing.T) {
 	t.Run("account uid differs from the record", func(t *testing.T) {
 		s, _, cfg := newSys(t)
 		os.MkdirAll(cfg.UIDDir, 0o700)
-		os.WriteFile(filepath.Join(cfg.UIDDir, "tasks"), []byte("20001\n"), 0o600)
-		appendFile(t, cfg.PasswdFile, "tasks:x:20005:20005::/home/tasks:/usr/sbin/nologin\n")
+		os.WriteFile(filepath.Join(cfg.UIDDir, "web-a"), []byte("20001\n"), 0o600)
+		appendFile(t, cfg.PasswdFile, "web-a:x:20005:20005::/home/web-a:/usr/sbin/nologin\n")
 		// everything else about the account is in order, so only the record mismatch can refuse it
 		os.MkdirAll(filepath.Join(cfg.UserRunRoot, "20005"), 0o755)
 		os.WriteFile(filepath.Join(cfg.UserRunRoot, "20005", "bus"), nil, 0o600)
-		if err := s.EnsureUser(ctx, "tasks"); err == nil {
+		if err := s.EnsureUser(ctx, "web-a"); err == nil {
 			t.Fatal("an account whose uid differs from its record was adopted")
 		}
 	})
 	for _, rec := range []string{"5\n", "29999999\n", "x\n", "19999\n", "30000\n"} {
 		s, _, cfg := newSys(t)
 		os.MkdirAll(cfg.UIDDir, 0o700)
-		os.WriteFile(filepath.Join(cfg.UIDDir, "tasks"), []byte(rec), 0o600)
-		if err := s.EnsureUser(ctx, "tasks"); err == nil || !strings.Contains(err.Error(), "bad uid record") {
+		os.WriteFile(filepath.Join(cfg.UIDDir, "web-a"), []byte(rec), 0o600)
+		if err := s.EnsureUser(ctx, "web-a"); err == nil || !strings.Contains(err.Error(), "bad uid record") {
 			t.Errorf("record %q: %v", strings.TrimSpace(rec), err)
 		}
 	}
 	for _, rec := range []string{"20000\n", "29999\n"} { // the range's own ends are valid
 		s, _, cfg := newSys(t)
 		os.MkdirAll(cfg.UIDDir, 0o700)
-		os.WriteFile(filepath.Join(cfg.UIDDir, "tasks"), []byte(rec), 0o600)
-		if err := s.EnsureUser(ctx, "tasks"); err != nil {
+		os.WriteFile(filepath.Join(cfg.UIDDir, "web-a"), []byte(rec), 0o600)
+		if err := s.EnsureUser(ctx, "web-a"); err != nil {
 			t.Errorf("record %q: %v", strings.TrimSpace(rec), err)
 		}
 	}
@@ -848,11 +848,11 @@ func TestEnsureUserRefusesInconsistentRecords(t *testing.T) {
 func TestNewUIDSkipsAccountsAlreadyInTheRange(t *testing.T) {
 	s, _, cfg := newSys(t)
 	appendFile(t, cfg.PasswdFile, "stray:x:20000:20000::/home/stray:/usr/sbin/nologin\n") // unrecorded, but the uid is taken
-	if err := s.EnsureUser(context.Background(), "tasks"); err != nil {
+	if err := s.EnsureUser(context.Background(), "web-a"); err != nil {
 		t.Fatal(err)
 	}
 	pw, _ := os.ReadFile(cfg.PasswdFile)
-	if !strings.Contains(string(pw), "tasks:x:20001:") {
+	if !strings.Contains(string(pw), "web-a:x:20001:") {
 		t.Fatalf("%s", pw)
 	}
 }
@@ -860,21 +860,21 @@ func TestNewUIDSkipsAccountsAlreadyInTheRange(t *testing.T) {
 func TestEnsureUserRepairsAMissingSubGIDRange(t *testing.T) {
 	s, fx, cfg := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
+	s.EnsureUser(ctx, "web-a")
 	os.Remove(cfg.SubGIDFile) // only the gid side lost
 	fx.calls = nil
-	if err := s.EnsureUser(ctx, "tasks"); err != nil {
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
 		t.Fatal(err)
 	}
-	if !fx.has("usermod --add-subuids 1000000-1065535 --add-subgids 1000000-1065535 tasks") {
+	if !fx.has("usermod --add-subuids 1000000-1065535 --add-subgids 1000000-1065535 web-a") {
 		t.Fatalf("not repaired: %v", fx.calls)
 	}
 }
 
 func TestEnsureUserDirectories(t *testing.T) {
 	s, fx, cfg := newSys(t)
-	s.EnsureUser(context.Background(), "tasks")
-	if !fx.has("install -d -m 0700 -o tasks -g tasks " + filepath.Join(cfg.AppsDir, "tasks")) {
+	s.EnsureUser(context.Background(), "web-a")
+	if !fx.has("install -d -m 0700 -o web-a -g web-a " + filepath.Join(cfg.AppsDir, "web-a")) {
 		t.Fatalf("the data directory is not private to its user: %v", fx.calls)
 	}
 }
@@ -887,7 +887,7 @@ func TestEnsureUserRefusesAStorageDriverItDoesNotKnow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EnsureUser(context.Background(), "tasks"); err == nil || !strings.Contains(err.Error(), "storage driver") {
+	if err := s.EnsureUser(context.Background(), "web-a"); err == nil || !strings.Contains(err.Error(), "storage driver") {
 		t.Fatalf("%v", err)
 	}
 	for _, c := range fx.calls {
@@ -899,15 +899,15 @@ func TestEnsureUserRefusesAStorageDriverItDoesNotKnow(t *testing.T) {
 
 func TestHostRefusesATraversingHealthPath(t *testing.T) {
 	s, fx, _ := newSys(t)
-	s.EnsureUser(context.Background(), "tasks")
+	s.EnsureUser(context.Background(), "web-a")
 	fx.calls = nil
-	d := desc("tasks")
+	d := desc("web-a")
 	for _, p := range []string{"/..", "/a/../b", "//x"} {
 		d.HealthPath = p
-		if err := s.Probe(context.Background(), "tasks", d); err == nil || !strings.Contains(err.Error(), "invalid") {
+		if err := s.Probe(context.Background(), "web-a", d); err == nil || !strings.Contains(err.Error(), "invalid") {
 			t.Errorf("%q: %v", p, err)
 		}
-		if err := s.Start(context.Background(), "tasks", image, d, nil); err == nil {
+		if err := s.Start(context.Background(), "web-a", image, d, nil); err == nil {
 			t.Errorf("start accepted %q", p)
 		}
 	}
@@ -916,10 +916,10 @@ func TestHostRefusesATraversingHealthPath(t *testing.T) {
 func TestMigrateArgumentsFollowTheImageAsSeparateWords(t *testing.T) {
 	s, fx, _ := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
-	d := desc("tasks")
+	s.EnsureUser(ctx, "web-a")
+	d := desc("web-a")
 	d.MigrateArgs = []string{"up", "--target=latest"}
-	if err := s.Migrate(ctx, "tasks", image, d, nil); err != nil {
+	if err := s.Migrate(ctx, "web-a", image, d, nil); err != nil {
 		t.Fatal(err)
 	}
 	var c string
@@ -933,7 +933,7 @@ func TestMigrateArgumentsFollowTheImageAsSeparateWords(t *testing.T) {
 	}
 	for _, bad := range [][]string{{"a b"}, {"$(x)"}, {"a;b"}, {`"q"`}, {""}, {"1", "2", "3", "4", "5", "6", "7", "8", "9"}} {
 		d.MigrateArgs = bad
-		if err := s.Migrate(ctx, "tasks", image, d, nil); err == nil {
+		if err := s.Migrate(ctx, "web-a", image, d, nil); err == nil {
 			t.Errorf("argument list %q accepted", bad)
 		}
 	}
@@ -945,7 +945,7 @@ func TestMigrateArgumentsFollowTheImageAsSeparateWords(t *testing.T) {
 
 func TestMigrateOutputReachesTheJobLogNotThePlatformWording(t *testing.T) {
 	s, fx, _ := newSys(t)
-	s.EnsureUser(context.Background(), "tasks")
+	s.EnsureUser(context.Background(), "web-a")
 	fx.failOn = func(c Cmd) error {
 		if strings.Contains(strings.Join(c.Args, " "), "podman run") {
 			return &ExecError{Name: "runuser", Err: errors.New("exit status 3"), Stderr: "relation \"x\" does not exist"}
@@ -954,7 +954,7 @@ func TestMigrateOutputReachesTheJobLogNotThePlatformWording(t *testing.T) {
 	}
 	var got []string
 	ctx := jobs.WithLog(context.Background(), func(t string) { got = append(got, t) })
-	if err := s.Migrate(ctx, "tasks", image, desc("tasks"), nil); err == nil {
+	if err := s.Migrate(ctx, "web-a", image, desc("web-a"), nil); err == nil {
 		t.Fatal("a failing migration succeeded")
 	}
 	if len(got) != 1 || got[0] != `relation "x" does not exist` || strings.Contains(got[0], "exit status") || strings.Contains(got[0], "runuser") {
@@ -965,9 +965,9 @@ func TestMigrateOutputReachesTheJobLogNotThePlatformWording(t *testing.T) {
 func TestLogsReadTheNamespaceUsersOwnJournal(t *testing.T) {
 	s, fx, _ := newSys(t)
 	ctx := context.Background()
-	s.EnsureUser(ctx, "tasks")
-	s.Logs(ctx, "tasks")
-	if !fx.has("runuser -u tasks -- env") || !fx.has("journalctl --user --unit union-tasks.service --lines 60 --no-pager --output cat") {
+	s.EnsureUser(ctx, "web-a")
+	s.Logs(ctx, "web-a")
+	if !fx.has("runuser -u web-a -- env") || !fx.has("journalctl --user --unit union-web-a.service --lines 60 --no-pager --output cat") {
 		t.Errorf("%v", fx.calls)
 	}
 	if got := s.Logs(ctx, "Bad;Label"); got != "" {
@@ -977,17 +977,17 @@ func TestLogsReadTheNamespaceUsersOwnJournal(t *testing.T) {
 
 func TestAppLearnsItsPublicURLAndPassesNoClientChain(t *testing.T) {
 	s, _, cfg := newSys(t)
-	ca, err := s.containerArgs("tasks", image, desc("tasks"), "/x.env")
+	ca, err := s.containerArgs("web-a", image, desc("web-a"), "/x.env")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(strings.Join(ca, " "), "--env=APP_PUBLIC_URL=https://tasks."+cfg.Domain) {
+	if !strings.Contains(strings.Join(ca, " "), "--env=APP_PUBLIC_URL=https://web-a."+cfg.Domain) {
 		t.Errorf("no public url: %v", ca)
 	}
-	if err := s.WriteEdge(context.Background(), "tasks", desc("tasks")); err != nil {
+	if err := s.WriteEdge(context.Background(), "web-a", desc("web-a")); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := os.ReadFile(filepath.Join(cfg.EdgeDir, "tasks.conf"))
+	b, _ := os.ReadFile(filepath.Join(cfg.EdgeDir, "web-a.conf"))
 	if strings.Contains(string(b), "$http_x_forwarded_for") || !strings.Contains(string(b), "X-Forwarded-For $union_client_ip") || !strings.Contains(string(b), "X-Real-IP $union_client_ip") {
 		t.Errorf("the edge passes a client-supplied chain:\n%s", b)
 	}
@@ -1006,22 +1006,22 @@ func TestDatabaseSizeAndLoginHoldPassTheLabelAsAVariable(t *testing.T) {
 	s, fx, _ := newSys(t)
 	ctx := context.Background()
 	fx.failOn = func(c Cmd) error { return nil }
-	if _, err := s.DatabaseSize(ctx, "tasks"); err == nil {
+	if _, err := s.DatabaseSize(ctx, "web-a"); err == nil {
 		t.Error("an empty answer was taken for a size") // the fake prints nothing
 	}
 	last := func() string { // the stdin of the most recent psql call (every call has the same command line, so the map holds only the latest)
 		for line, in := range fx.stdins {
-			if strings.Contains(line, "label=tasks") && !strings.Contains(line, "-A -t") {
+			if strings.Contains(line, "label=web-a") && !strings.Contains(line, "-A -t") {
 				return line + "\n" + in
 			}
 		}
 		return ""
 	}
-	if err := s.SetLogin(ctx, "tasks", false); err != nil {
+	if err := s.SetLogin(ctx, "web-a", false); err != nil {
 		t.Fatal(err)
 	}
 	hold := last()
-	if err := s.SetLogin(ctx, "tasks", true); err != nil {
+	if err := s.SetLogin(ctx, "web-a", true); err != nil {
 		t.Fatal(err)
 	}
 	release := last()
@@ -1029,7 +1029,7 @@ func TestDatabaseSizeAndLoginHoldPassTheLabelAsAVariable(t *testing.T) {
 		t.Errorf("hold %q release %q", hold, release)
 	}
 	for _, x := range []string{hold, release} {
-		if x == "" || !strings.Contains(x, "label=tasks") || !strings.Contains(x, "%I") || strings.Contains(strings.SplitN(x, "\n", 2)[1], "tasks") {
+		if x == "" || !strings.Contains(x, "label=web-a") || !strings.Contains(x, "%I") || strings.Contains(strings.SplitN(x, "\n", 2)[1], "web-a") {
 			t.Errorf("label spliced or call missing: %q", x)
 		}
 	}
@@ -1045,10 +1045,10 @@ func TestRestoreRunsAsTheRoleInOneTransactionFromStdin(t *testing.T) {
 	s, fx, cfg := newSys(t)
 	dump := filepath.Join(t.TempDir(), "x.dump")
 	os.WriteFile(dump, []byte("DUMP"), 0o600)
-	if err := s.Restore(context.Background(), "tasks", dump); err != nil {
+	if err := s.Restore(context.Background(), "web-a", dump); err != nil {
 		t.Fatal(err)
 	}
-	want := "runuser -u tasks -- pg_restore --no-password --host " + cfg.PGSocketDir + " --dbname tasks --single-transaction --clean --if-exists --no-owner --exit-on-error"
+	want := "runuser -u web-a -- pg_restore --no-password --host " + cfg.PGSocketDir + " --dbname web-a --single-transaction --clean --if-exists --no-owner --exit-on-error"
 	if !fx.has(want) || fx.has("-u postgres -- pg_restore") {
 		t.Errorf("%v", fx.calls)
 	}
@@ -1056,11 +1056,11 @@ func TestRestoreRunsAsTheRoleInOneTransactionFromStdin(t *testing.T) {
 		t.Errorf("the dump was not fed on stdin: %q", fx.stdins[want])
 	}
 	for _, bad := range []string{"relative.dump", "/a b.dump", "/a/../b.dump", "/x;y"} {
-		if s.Restore(context.Background(), "tasks", bad) == nil {
+		if s.Restore(context.Background(), "web-a", bad) == nil {
 			t.Errorf("%q accepted", bad)
 		}
 	}
-	if s.Restore(context.Background(), "tasks", filepath.Join(t.TempDir(), "missing")) == nil {
+	if s.Restore(context.Background(), "web-a", filepath.Join(t.TempDir(), "missing")) == nil {
 		t.Error("a missing dump was restored")
 	}
 }

@@ -191,7 +191,7 @@ curl_edge() { # curl_edge <host> <client> <extra curl args>: through the real ed
 check "the platform health answers 200 with the per-zone client certificate" "[[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
 check "no client certificate: the connection is closed" "! curl_edge union.example.com '' -o /dev/null"
 check "a client certificate from another CA is refused (never 200)" "[[ \"\$(curl_edge union.example.com wrongclient -o /dev/null -w %{http_code} || true)\" != 200 ]]"
-check "an unknown host with a valid client certificate: closed" "! curl_edge tasks.example.com client -o /dev/null"
+check "an unknown host with a valid client certificate: closed" "! curl_edge other.example.com client -o /dev/null"
 check "from another network, the edge answers with the client certificate" "sh 'ip netns exec peer curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:10.99.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -o /dev/null -w %{http_code} https://union.example.com/healthz' | grep -q 200"
 check "port 80 stays closed with nginx running" "! reach 80"
 check "nginx workers run as the unprivileged edge user" "sh 'ps -o user= -C nginx | sort -u | grep -qx union-edge'"
