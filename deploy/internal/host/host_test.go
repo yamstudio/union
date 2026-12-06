@@ -689,3 +689,47 @@ func TestWriteEdgeBlockHasNothingFromTheCaller(t *testing.T) {
 		t.Errorf("descriptor text reached the edge block:\n%s", b)
 	}
 }
+
+func TestHasImageAndActiveAskTheNamespaceUsersOwnManager(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	if s.HasImage(ctx, "tasks", image) || s.Active(ctx, "tasks") {
+		t.Fatal("answered yes for a user that does not exist")
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("commands ran without a user: %v", fx.calls)
+	}
+	if err := s.EnsureUser(ctx, "tasks"); err != nil {
+		t.Fatal(err)
+	}
+	fx.calls = nil
+	if !s.HasImage(ctx, "tasks", image) || !s.Active(ctx, "tasks") {
+		t.Fatal("no")
+	}
+	joined := strings.Join(fx.calls, "\n")
+	for _, want := range []string{"runuser -u tasks -- env", "podman image exists -- " + image, "systemctl --user is-active --quiet -- union-tasks.service"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q in\n%s", want, joined)
+		}
+	}
+	// a failing command means "no", never a panic or a yes
+	fx.failOn = func(Cmd) error { return fmt.Errorf("exit 1") }
+	if s.HasImage(ctx, "tasks", image) || s.Active(ctx, "tasks") {
+		t.Fatal("a failure counted as present")
+	}
+}
+
+func TestHasImageRefusesNamesAndNonIDs(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	fx.calls = nil
+	for _, img := range []string{"", "latest", "localhost/app:v1", "sha256:" + image, image[:63], "--all"} {
+		if s.HasImage(ctx, "tasks", img) {
+			t.Errorf("%q accepted", img)
+		}
+	}
+	if s.HasImage(ctx, "Bad;Label", image) || s.Active(ctx, "Bad;Label") || len(fx.calls) != 0 {
+		t.Fatalf("bad label reached the host: %v", fx.calls)
+	}
+}

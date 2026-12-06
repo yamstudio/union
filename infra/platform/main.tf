@@ -196,7 +196,8 @@ resource "azurerm_storage_container" "state_platform" {
   container_access_type = "private"
 }
 
-# Old image archives expire; the host keeps the last few images locally for rollback.
+# Old image archives expire. The host keeps images in its own stores, but a rebuilt host fetches the current and previous archive of each
+# app from here again, so the retention must exceed the longest gap between deployments of any app (DESIGN.md, R18).
 resource "azurerm_storage_management_policy" "images" {
   storage_account_id = azurerm_storage_account.main.id
 

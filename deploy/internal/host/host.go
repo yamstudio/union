@@ -698,6 +698,32 @@ func (s *System) Start(ctx context.Context, label, image string, d descriptor.De
 	return nil
 }
 
+// HasImage reports whether the namespace user's store holds the image. Any failure counts as absent: loading it again is idempotent.
+func (s *System) HasImage(ctx context.Context, label, image string) bool {
+	if okLabel(label) != nil || !imageIDRE.MatchString(image) {
+		return false
+	}
+	a, found, err := s.lookup(label)
+	if err != nil || !found {
+		return false
+	}
+	_, err = s.asUser(ctx, a, nil, "podman", "image", "exists", "--", image)
+	return err == nil
+}
+
+// Active reports whether the namespace's service is running. Any failure counts as not running.
+func (s *System) Active(ctx context.Context, label string) bool {
+	if okLabel(label) != nil {
+		return false
+	}
+	a, found, err := s.lookup(label)
+	if err != nil || !found {
+		return false
+	}
+	_, err = s.asUser(ctx, a, nil, "systemctl", "--user", "is-active", "--quiet", "--", "union-"+label+".service")
+	return err == nil
+}
+
 // Stop stops the service and removes its enablement, so a deployment that never became healthy does not return at boot.
 func (s *System) Stop(ctx context.Context, label string) error {
 	if err := okLabel(label); err != nil {
