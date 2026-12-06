@@ -33,6 +33,12 @@ type Record struct {
 	// deployed with, without reading anything from an archive again.
 	Desc     descriptor.Descriptor `json:"desc"`
 	PrevDesc descriptor.Descriptor `json:"prev_desc"`
+	// Blob and SHA256 name the archive Current and Previous were loaded from (and the Prev pair for Previous), so a rebuilt host, whose
+	// image stores are gone, can fetch and verify them again. Records written before this field existed have none.
+	CurBlob  string `json:"cur_blob,omitempty"`
+	CurSHA   string `json:"cur_sha,omitempty"`
+	PrevBlob string `json:"prev_blob,omitempty"`
+	PrevSHA  string `json:"prev_sha,omitempty"`
 }
 
 // Table is rooted at a directory (for example /var/lib/union/state).

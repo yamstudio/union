@@ -28,6 +28,10 @@ type System interface {
 	Probe(ctx context.Context, label string, d descriptor.Descriptor) error
 	Stop(ctx context.Context, label string) error
 	WriteEdge(ctx context.Context, label string, d descriptor.Descriptor) error
+	// HasImage reports whether the namespace user's store holds the image id; Active whether its service is running. Both answer false
+	// on any doubt: the reconcile pass then repeats an idempotent step.
+	HasImage(ctx context.Context, label, image string) bool
+	Active(ctx context.Context, label string) bool
 }
 
 // Config holds platform limits.
@@ -129,6 +133,7 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 		return err
 	}
 	rec.Label, rec.Previous, rec.PrevEnv, rec.PrevDesc = d.Label, rec.Current, rec.Env, rec.Desc
+	rec.PrevBlob, rec.PrevSHA, rec.CurBlob, rec.CurSHA = rec.CurBlob, rec.CurSHA, j.Request.Blob, j.Request.SHA256
 	rec.Current, rec.Env, rec.Desc = image, j.Request.Env, d
 	if err := h.State.Save(j.NS, rec); err != nil {
 		return fmt.Errorf("record: %w", err)
@@ -165,6 +170,7 @@ func (h *Helper) rollback(ctx context.Context, j jobs.Job, progress func(jobs.St
 		return err
 	}
 	rec.Current, rec.Previous, rec.Env, rec.PrevEnv, rec.Desc, rec.PrevDesc = rec.Previous, rec.Current, rec.PrevEnv, rec.Env, rec.PrevDesc, rec.Desc
+	rec.CurBlob, rec.CurSHA, rec.PrevBlob, rec.PrevSHA = rec.PrevBlob, rec.PrevSHA, rec.CurBlob, rec.CurSHA
 	if err := h.State.Save(j.NS, rec); err != nil {
 		return fmt.Errorf("record: %w", err)
 	}

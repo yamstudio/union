@@ -336,6 +336,30 @@ check "it is not enabled at boot" "! sh 'test -e /etc/systemd/user/default.targe
 check "it has no edge block" "! sh 'test -e /etc/union/edge.d/e2efail.conf'"
 check "the edge configuration still validates" "sh 'nginx -t'"
 
+# A rebuilt OS disk: the data disk (state, uids, /srv/apps, Postgres) stays; the user, its home and image store, the unit, the
+# environment files, the tmpfiles entry, the edge block and the sub-ids are gone. The helper brings the namespace back at start.
+sh 'systemctl stop union-deploy-helper; loginctl disable-linger e2eapp; loginctl terminate-user e2eapp || true; sleep 1
+    userdel -r -f e2eapp || true; getent group e2eapp > /dev/null && groupdel e2eapp || true
+    sed -i "/^e2eapp:/d" /etc/subuid /etc/subgid
+    rm -rf /etc/systemd/user/union-e2eapp.service /etc/systemd/user/default.target.wants/union-e2eapp.service /etc/union/apps/e2eapp.env /etc/union/apps/e2eapp.migrate.env /etc/tmpfiles.d/union-e2eapp.conf /etc/union/edge.d/e2eapp.conf /run/apps/e2eapp
+    systemctl reload nginx; date +%s > /tmp/rebuilt' > /dev/null
+check "the rebuilt host really lost the user, the unit and the edge block" "! sh 'getent passwd e2eapp; test -e /etc/systemd/user/union-e2eapp.service; test -e /etc/union/edge.d/e2eapp.conf; test -d /home/e2eapp'"
+sh 'systemctl start union-deploy-helper' > /dev/null
+for i in {1..60}; do
+  if sh 'journalctl -u union-deploy-helper --since @$(cat /tmp/rebuilt) --no-pager | grep -q "reconcile finished"' 2> /dev/null; then break; fi
+  sleep 3
+done
+check "reconcile finished without errors" "sh 'journalctl -u union-deploy-helper --since @\$(cat /tmp/rebuilt) --no-pager | grep \"reconcile finished\" | grep -vq errors'"
+check "the user came back with its old uid and sub-ids" "[[ \"\$(sh 'id -u e2eapp')\" == 20000 ]] && sh 'grep -q ^e2eapp:40000:2000 /etc/subuid && grep -q ^e2eapp:40000:2000 /etc/subgid'"
+check "the app runs again with the last-good version and environment" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v1* ]] && [[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-1 ]]"
+check "the edge serves it again" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == v1* ]]"
+check "the data directory kept its content and its owner" "[[ \"\$(sh 'stat -c %u /srv/apps/e2eapp/migrated-v1')\" == 20000 ]]"
+check "the app role in Postgres is still the app's own" "sh \"runuser -u postgres -- psql -Atc \\\"select pg_get_userbyid(datdba) from pg_database where datname='e2eapp'\\\" | grep -qx e2eapp\""
+check "the socket directory is root-managed again (tmpfiles entry back)" "[[ \"\$(sh 'stat -c %U:%G:%a /run/apps/e2eapp; cat /etc/tmpfiles.d/union-e2eapp.conf | tail -1')\" == *'e2eapp:union-edge:2750'* ]]"
+r=$(api rollback a $id2) || true
+print -- "rollback after the rebuild: $r"
+check "the previous image was brought back too: a rollback works after a rebuild" "[[ '$r' == healthy* ]] && [[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
+
 # Nothing secret in the logs: neither tokens nor the storage token.
 sh 'journalctl -u union-deploy-api -u union-deploy-helper -u e2estub --no-pager > /tmp/e2ed.log'
 check "no token and no storage credential in the harness log" "! sh 'for f in /var/lib/e2e/tok/a /var/lib/e2e/tok/b /var/lib/e2e/tok/forged_*; do grep -qF \"\$(cat \$f)\" /tmp/e2ed.log && exit 0; done; grep -q stub-storage-token /tmp/e2ed.log'"

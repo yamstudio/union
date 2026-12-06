@@ -82,6 +82,15 @@ func main() {
 	defer stop()
 	go func() { <-ctx.Done(); l.Close() }()
 	log.Info("deploy helper listening", "peer_uid", puid)
+	// After a rebuild or a reboot, bring every recorded namespace back. It runs beside the server: a deployment for a namespace waits
+	// for that namespace's turn, and one broken namespace never stops the others.
+	go func() {
+		if err := h.Reconcile(ctx); err != nil {
+			log.Error("reconcile finished with errors", "err", err.Error())
+			return
+		}
+		log.Info("reconcile finished")
+	}()
 	srv := &ipc.Server{Runner: h, AllowedUID: uint32(puid), Log: log, JobTimeout: 20 * time.Minute}
 	if err := srv.Serve(context.WithoutCancel(ctx), l); err != nil {
 		die("serve", err)

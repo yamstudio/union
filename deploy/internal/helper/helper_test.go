@@ -67,6 +67,21 @@ type fakeSys struct {
 	live  int32
 	peak  int32
 	slow  time.Duration
+	imgs  map[string]bool // images in the (fake) stores
+	up    map[string]bool // labels whose service runs
+}
+
+// wipe is a rebuilt OS disk: no image store, nothing running.
+func (f *fakeSys) wipe() { f.mu.Lock(); f.imgs, f.up = nil, nil; f.mu.Unlock() }
+func (f *fakeSys) HasImage(_ context.Context, l, img string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.imgs[l+"/"+img]
+}
+func (f *fakeSys) Active(_ context.Context, l string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.up[l]
 }
 
 func (f *fakeSys) rec(name string) { f.mu.Lock(); f.calls = append(f.calls, name); f.mu.Unlock() }
@@ -92,7 +107,14 @@ func (f *fakeSys) Dump(_ context.Context, l string) error { f.rec("Dump"); retur
 func (f *fakeSys) Load(_ context.Context, l, a string) (string, error) {
 	f.rec("Load")
 	b := sha256.Sum256([]byte(filepath.Base(a)))
-	return "img-" + hex.EncodeToString(b[:3]), f.err("Load")
+	id := "img-" + hex.EncodeToString(b[:3])
+	f.mu.Lock()
+	if f.imgs == nil {
+		f.imgs = map[string]bool{}
+	}
+	f.imgs[l+"/"+id] = true
+	f.mu.Unlock()
+	return id, f.err("Load")
 }
 func (f *fakeSys) Migrate(_ context.Context, l, img string, d descriptor.Descriptor, env map[string]string) error {
 	f.rec("Migrate:" + img)
@@ -111,6 +133,10 @@ func (f *fakeSys) Start(_ context.Context, l, img string, d descriptor.Descripto
 	f.rec("Start:" + img + ":" + env["APP_V"])
 	f.mu.Lock()
 	f.cur = img
+	if f.up == nil {
+		f.up = map[string]bool{}
+	}
+	f.up[l] = true
 	f.mu.Unlock()
 	return f.err("Start", "Start:"+img)
 }
