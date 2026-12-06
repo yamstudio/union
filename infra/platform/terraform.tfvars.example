@@ -1,5 +1,6 @@
 # Copy to terraform.tfvars (gitignored).
 subscription_id  = "<subscription id>"
+resource_group_name = "<resource group name, chosen by the owner>"
 name             = "<codename of the deployment>"
 location         = "<region>"
 admin_public_key = "<ssh public key>"
