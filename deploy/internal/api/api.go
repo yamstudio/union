@@ -22,6 +22,8 @@ import (
 // Helper does the privileged work for a job and reports progress. It is the only way the API causes any effect on the host.
 type Helper interface {
 	Run(ctx context.Context, j jobs.Job, progress func(jobs.State, string)) error
+	// Status reports what the namespace is running now.
+	Status(ctx context.Context, ns string) (jobs.Status, error)
 }
 
 // Healthy reports whether the host as a whole is healthy (served as 200 or 503 on /healthz).
@@ -51,7 +53,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("POST /v1/deployments", s.create)
 	mux.HandleFunc("GET /v1/deployments/{id}", s.get)
-	mux.HandleFunc("POST /v1/deployments/{id}/rollback", s.rollback)
+	mux.HandleFunc("GET /v1/deployments/{id}/log", s.log)
+	mux.HandleFunc("GET /v1/status", s.status)
+	mux.HandleFunc("POST /v1/rollback", s.rollback)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { status(w, http.StatusNotFound) })
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -158,7 +162,9 @@ func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	writeJob(w, http.StatusOK, j)
 }
 
-func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
+// log returns the output of the job's migration and start (the tail, plain text) to the job's own namespace. Nothing else reaches it:
+// the platform's own errors stay in the operator log.
+func (s *Server) log(w http.ResponseWriter, r *http.Request) {
 	ns, ok := s.auth(w, r)
 	if !ok {
 		return
@@ -168,16 +174,48 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		status(w, http.StatusNotFound)
 		return
 	}
-	if _, found := s.Store.Get(ns, id); !found {
+	j, found := s.Store.Get(ns, id)
+	if !found {
 		status(w, http.StatusNotFound)
 		return
 	}
-	j, err := s.Store.Create(ns, request.Deployment{}, true, id)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(j.Log))
+}
+
+// status says which versions the caller's namespace runs, by the sha256 of the archive each was deployed from, so a pipeline can prove
+// that what runs is what it built, and can decide on a rollback without a job id.
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	ns, ok := s.auth(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	st, err := s.Helper.Status(ctx, ns)
+	if err != nil {
+		status(w, http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(st)
+}
+
+// rollback swaps the namespace's current and previous versions. It takes no id: the target is always the previous version, which is
+// what the namespace's own record says, so it works after a service restart and cannot name anything else.
+func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
+	ns, ok := s.auth(w, r)
+	if !ok {
+		return
+	}
+	j, err := s.Store.Create(ns, request.Deployment{}, true, "")
 	if err != nil {
 		status(w, http.StatusConflict)
 		return
 	}
-	audit.Log(s.Log, audit.Entry{Event: audit.Rollback, NS: ns, Job: j.ID, Outcome: audit.OK, Detail: "target=" + id})
+	audit.Log(s.Log, audit.Entry{Event: audit.Rollback, NS: ns, Job: j.ID, Outcome: audit.OK})
 	s.start(j)
 	writeJob(w, http.StatusAccepted, j)
 }
@@ -195,6 +233,7 @@ func (s *Server) start(j jobs.Job) {
 	go func() {
 		ctx, cancel := context.WithTimeout(base, timeout)
 		defer cancel()
+		ctx = jobs.WithLog(ctx, func(t string) { s.Store.AppendLog(j.ID, t) })
 		defer func() {
 			if rec := recover(); rec != nil {
 				audit.Log(s.Log, audit.Entry{Event: audit.Panic, NS: j.NS, Job: j.ID, Outcome: audit.Failed})

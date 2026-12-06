@@ -3,9 +3,11 @@
 package jobs
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,7 +47,62 @@ type Job struct {
 	Created  time.Time
 	Request  request.Deployment
 	Rollback bool
-	Target   string // for a rollback: the job whose predecessor image is restored
+	Target   string // for a rollback: the job whose predecessor image is restored (empty: the namespace's previous version)
+	Log      string // output of the migration and the start, for the owning namespace only (bounded; see AppendLog)
+}
+
+// Version names one deployed image by the sha256 of its archive, the value the caller built and sent.
+type Version struct {
+	SHA256 string `json:"sha256"`
+}
+
+// Status is what a namespace is running now. Running is false when the service is down. A version is absent when it is unknown (nothing
+// deployed yet, no previous version, or a record written before the hash was kept).
+type Status struct {
+	Current  *Version `json:"current,omitempty"`
+	Previous *Version `json:"previous,omitempty"`
+	Running  bool     `json:"running"`
+}
+
+const (
+	// MaxLogBytes bounds the log kept per job; MaxLogChunk bounds one piece sent by the helper.
+	MaxLogBytes = 16 << 10
+	MaxLogChunk = 8 << 10
+)
+
+type logKey struct{}
+
+// WithLog returns a context whose Log calls go to sink. The helper's steps log through the context so no signature has to carry it.
+func WithLog(ctx context.Context, sink func(string)) context.Context {
+	return context.WithValue(ctx, logKey{}, sink)
+}
+
+// Log sends one piece of job output (the tail of a migration's or an app's output) to the context's sink, if any. The text is reduced to
+// printable ASCII and newlines and bounded, so what reaches a caller is plain text and never a control sequence.
+func Log(ctx context.Context, text string) {
+	if sink, ok := ctx.Value(logKey{}).(func(string)); ok {
+		if t := Clean(text); t != "" {
+			sink(t)
+		}
+	}
+}
+
+// Clean keeps the last MaxLogChunk bytes of text as printable ASCII, tabs and newlines (anything else becomes '?').
+func Clean(text string) string {
+	if len(text) > MaxLogChunk {
+		text = text[len(text)-MaxLogChunk:]
+	}
+	var b strings.Builder
+	for _, r := range text {
+		switch {
+		case r == '\n' || r == '\t' || (r >= 0x20 && r < 0x7f):
+			b.WriteRune(r)
+		case r == '\r':
+		default:
+			b.WriteByte('?')
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 var (
@@ -125,5 +182,23 @@ func (s *Store) Update(id string, st State, reason string) {
 	j.State, j.Reason = st, reason
 	if st.terminal() && s.active[j.NS] == id {
 		delete(s.active, j.NS)
+	}
+}
+
+// AppendLog adds output to a job, keeping only the last MaxLogBytes. A terminal job still accepts it: the output of the step that
+// failed arrives just before the verdict, and the order is not guaranteed across the goroutines that report them.
+func (s *Store) AppendLog(id, text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs[id]
+	if !ok || text == "" {
+		return
+	}
+	if j.Log != "" {
+		j.Log += "\n"
+	}
+	j.Log += text
+	if len(j.Log) > MaxLogBytes {
+		j.Log = j.Log[len(j.Log)-MaxLogBytes:]
 	}
 }

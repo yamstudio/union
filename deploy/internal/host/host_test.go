@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"yamstudio.unicorn/deploy/internal/descriptor"
+	"yamstudio.unicorn/deploy/internal/jobs"
 )
 
 // fakeExec records every command and simulates the few that change files this package reads back (groupadd, useradd, usermod,
@@ -66,7 +68,7 @@ func (f *fakeExec) Run(ctx context.Context, c Cmd) ([]byte, error) {
 		appendFile(f.t, f.cfg.SubUIDFile, fmt.Sprintf("%s:%s:%d\n", name, lo, f.cfg.SubIDSize))
 		appendFile(f.t, f.cfg.SubGIDFile, fmt.Sprintf("%s:%s:%d\n", name, lo, f.cfg.SubIDSize))
 	case "runuser":
-		if len(c.Args) > 3 && c.Args[1] == "postgres" && c.Args[3] == "pg_dump" && c.Stdout != nil {
+		if len(c.Args) > 3 && c.Args[3] == "pg_dump" && c.Stdout != nil {
 			io.WriteString(c.Stdout, "DUMP")
 		}
 		if strings.Contains(line, "podman load") {
@@ -332,6 +334,11 @@ func TestDumpKeepsTheNewestAndDropsFailures(t *testing.T) {
 	b, _ := os.ReadFile(filepath.Join(cfg.DumpDir, "tasks", ents[0].Name()))
 	if string(b) != "DUMP" {
 		t.Errorf("dump content %q", b)
+	}
+	// pg_dump needs pg_roles, which is closed to app roles, so it runs as the superuser; --no-acl keeps the closed catalogs' ACLs out of
+	// the dump so that the restore, which runs as the role, can replay it.
+	if !fx.has("runuser -u postgres -- pg_dump --format=custom --no-password --no-acl --dbname tasks") {
+		t.Errorf("unexpected dump command: %v", fx.calls)
 	}
 	fx.failOn = func(c Cmd) error {
 		if len(c.Args) > 3 && c.Args[3] == "pg_dump" {
@@ -903,5 +910,157 @@ func TestHostRefusesATraversingHealthPath(t *testing.T) {
 		if err := s.Start(context.Background(), "tasks", image, d, nil); err == nil {
 			t.Errorf("start accepted %q", p)
 		}
+	}
+}
+
+func TestMigrateArgumentsFollowTheImageAsSeparateWords(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	d := desc("tasks")
+	d.MigrateArgs = []string{"up", "--target=latest"}
+	if err := s.Migrate(ctx, "tasks", image, d, nil); err != nil {
+		t.Fatal(err)
+	}
+	var c string
+	for _, x := range fx.calls {
+		if strings.Contains(x, "podman run") {
+			c = x
+		}
+	}
+	if !strings.HasSuffix(c, "--entrypoint=/app/migrate "+image+" up --target=latest") {
+		t.Errorf("arguments are not after the image: %s", c)
+	}
+	for _, bad := range [][]string{{"a b"}, {"$(x)"}, {"a;b"}, {`"q"`}, {""}, {"1", "2", "3", "4", "5", "6", "7", "8", "9"}} {
+		d.MigrateArgs = bad
+		if err := s.Migrate(ctx, "tasks", image, d, nil); err == nil {
+			t.Errorf("argument list %q accepted", bad)
+		}
+	}
+	d.Migrate, d.MigrateArgs = "", []string{"up"}
+	if err := okDesc(d); err == nil {
+		t.Error("arguments without a migrate path accepted")
+	}
+}
+
+func TestMigrateOutputReachesTheJobLogNotThePlatformWording(t *testing.T) {
+	s, fx, _ := newSys(t)
+	s.EnsureUser(context.Background(), "tasks")
+	fx.failOn = func(c Cmd) error {
+		if strings.Contains(strings.Join(c.Args, " "), "podman run") {
+			return &ExecError{Name: "runuser", Err: errors.New("exit status 3"), Stderr: "relation \"x\" does not exist"}
+		}
+		return nil
+	}
+	var got []string
+	ctx := jobs.WithLog(context.Background(), func(t string) { got = append(got, t) })
+	if err := s.Migrate(ctx, "tasks", image, desc("tasks"), nil); err == nil {
+		t.Fatal("a failing migration succeeded")
+	}
+	if len(got) != 1 || got[0] != `relation "x" does not exist` || strings.Contains(got[0], "exit status") || strings.Contains(got[0], "runuser") {
+		t.Fatalf("log %q", got)
+	}
+}
+
+func TestLogsReadTheNamespaceUsersOwnJournal(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	s.Logs(ctx, "tasks")
+	if !fx.has("runuser -u tasks -- env") || !fx.has("journalctl --user --unit union-tasks.service --lines 60 --no-pager --output cat") {
+		t.Errorf("%v", fx.calls)
+	}
+	if got := s.Logs(ctx, "Bad;Label"); got != "" {
+		t.Errorf("bad label read a journal: %q", got)
+	}
+}
+
+func TestAppLearnsItsPublicURLAndPassesNoClientChain(t *testing.T) {
+	s, _, cfg := newSys(t)
+	ca, err := s.containerArgs("tasks", image, desc("tasks"), "/x.env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(ca, " "), "--env=APP_PUBLIC_URL=https://tasks."+cfg.Domain) {
+		t.Errorf("no public url: %v", ca)
+	}
+	if err := s.WriteEdge(context.Background(), "tasks", desc("tasks")); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(cfg.EdgeDir, "tasks.conf"))
+	if strings.Contains(string(b), "$http_x_forwarded_for") || !strings.Contains(string(b), "X-Forwarded-For $union_client_ip") || !strings.Contains(string(b), "X-Real-IP $union_client_ip") {
+		t.Errorf("the edge passes a client-supplied chain:\n%s", b)
+	}
+}
+
+func TestEnvKeysMayBeMixedCaseAfterThePrefix(t *testing.T) {
+	if err := okEnv(map[string]string{"DOTNET_gcConcurrent": "0", "DOTNET_TieredPGO": "0"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := okEnv(map[string]string{"FOO_bar": "1"}); err == nil {
+		t.Fatal("an unprefixed key was accepted")
+	}
+}
+
+func TestDatabaseSizeAndLoginHoldPassTheLabelAsAVariable(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	fx.failOn = func(c Cmd) error { return nil }
+	if _, err := s.DatabaseSize(ctx, "tasks"); err == nil {
+		t.Error("an empty answer was taken for a size") // the fake prints nothing
+	}
+	last := func() string { // the stdin of the most recent psql call (every call has the same command line, so the map holds only the latest)
+		for line, in := range fx.stdins {
+			if strings.Contains(line, "label=tasks") && !strings.Contains(line, "-A -t") {
+				return line + "\n" + in
+			}
+		}
+		return ""
+	}
+	if err := s.SetLogin(ctx, "tasks", false); err != nil {
+		t.Fatal(err)
+	}
+	hold := last()
+	if err := s.SetLogin(ctx, "tasks", true); err != nil {
+		t.Fatal(err)
+	}
+	release := last()
+	if !strings.Contains(hold, "NOLOGIN") || strings.Contains(release, "NOLOGIN") || !strings.Contains(release, "LOGIN") {
+		t.Errorf("hold %q release %q", hold, release)
+	}
+	for _, x := range []string{hold, release} {
+		if x == "" || !strings.Contains(x, "label=tasks") || !strings.Contains(x, "%I") || strings.Contains(strings.SplitN(x, "\n", 2)[1], "tasks") {
+			t.Errorf("label spliced or call missing: %q", x)
+		}
+	}
+	if !strings.Contains(hold, "pg_terminate_backend") {
+		t.Error("a held role keeps its sessions")
+	}
+	if s.SetLogin(ctx, "Bad;Label", false) == nil {
+		t.Error("bad label accepted")
+	}
+}
+
+func TestRestoreRunsAsTheRoleInOneTransactionFromStdin(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	dump := filepath.Join(t.TempDir(), "x.dump")
+	os.WriteFile(dump, []byte("DUMP"), 0o600)
+	if err := s.Restore(context.Background(), "tasks", dump); err != nil {
+		t.Fatal(err)
+	}
+	want := "runuser -u tasks -- pg_restore --no-password --host " + cfg.PGSocketDir + " --dbname tasks --single-transaction --clean --if-exists --no-owner --exit-on-error"
+	if !fx.has(want) || fx.has("-u postgres -- pg_restore") {
+		t.Errorf("%v", fx.calls)
+	}
+	if fx.stdins[want] != "DUMP" {
+		t.Errorf("the dump was not fed on stdin: %q", fx.stdins[want])
+	}
+	for _, bad := range []string{"relative.dump", "/a b.dump", "/a/../b.dump", "/x;y"} {
+		if s.Restore(context.Background(), "tasks", bad) == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if s.Restore(context.Background(), "tasks", filepath.Join(t.TempDir(), "missing")) == nil {
+		t.Error("a missing dump was restored")
 	}
 }

@@ -21,8 +21,9 @@ type Descriptor struct {
 	Label       string
 	HealthPath  string
 	MemoryMiB   int
-	Database    string // "postgres" or "none"
-	Migrate     string // absolute path in the image, or empty
+	Database    string   // "postgres" or "none"
+	Migrate     string   // absolute path in the image, or empty
+	MigrateArgs []string // arguments handed to Migrate (at most MaxMigrateArgs, each matching MigrateArgRE)
 	PublicPaths []string
 }
 
@@ -30,12 +31,16 @@ var (
 	healthRE  = regexp.MustCompile(`^/[A-Za-z0-9._~/-]{0,64}$`)
 	migrateRE = regexp.MustCompile(`^/[A-Za-z0-9._/-]{1,128}$`)
 	// Public paths are limited to static icons and the manifest (risk R5): a mistake here would expose data without sign-in.
-	publicRE = regexp.MustCompile(`^/[A-Za-z0-9._~-]{1,64}\.(png|ico|svg|jpg|webmanifest)$`)
+	// MigrateArgRE is the shape of one migrate argument: no whitespace, quote, backslash, dollar or percent sign, so an argument is one
+	// plain token wherever it ends up. The host checks it again at the point of use.
+	MigrateArgRE = regexp.MustCompile(`^[A-Za-z0-9._/=:,@+-]{1,128}$`)
+	publicRE     = regexp.MustCompile(`^/[A-Za-z0-9._~-]{1,64}\.(png|ico|svg|jpg|webmanifest)$`)
 )
 
 const (
 	prefix           = "union."
 	maxPublicPaths   = 8
+	MaxMigrateArgs   = 8
 	DefaultMemoryMiB = 256
 )
 
@@ -91,10 +96,11 @@ func FromLabels(labels map[string]string, maxMemoryMiB int) (Descriptor, error) 
 		return Descriptor{}, bad("database")
 	}
 	if v, ok := get["migrate"]; ok {
-		if !migrateRE.MatchString(v) || strings.Contains(v, "..") || strings.Contains(v, "//") {
+		path, args, err := parseMigrate(v)
+		if err != nil {
 			return Descriptor{}, bad("migrate")
 		}
-		d.Migrate = v
+		d.Migrate, d.MigrateArgs = path, args
 	}
 	if v, ok := get["public-paths"]; ok && v != "" {
 		parts := strings.Split(v, ",")
@@ -109,6 +115,32 @@ func FromLabels(labels map[string]string, maxMemoryMiB int) (Descriptor, error) 
 		}
 	}
 	return d, nil
+}
+
+// parseMigrate reads union.migrate: either one absolute path, or a JSON array of strings whose first element is that path and whose
+// others are its arguments. Nothing is split on spaces or run through a shell: the platform passes each element as one argument.
+func parseMigrate(v string) (string, []string, error) {
+	argv := []string{v}
+	if strings.HasPrefix(v, "[") {
+		dec := json.NewDecoder(strings.NewReader(v))
+		dec.DisallowUnknownFields()
+		argv = nil
+		if err := dec.Decode(&argv); err != nil || dec.More() || len(argv) == 0 {
+			return "", nil, errors.New("migrate json")
+		}
+	}
+	if len(argv)-1 > MaxMigrateArgs {
+		return "", nil, errors.New("migrate args count")
+	}
+	if !migrateRE.MatchString(argv[0]) || strings.Contains(argv[0], "..") || strings.Contains(argv[0], "//") {
+		return "", nil, errors.New("migrate path")
+	}
+	for _, a := range argv[1:] {
+		if !MigrateArgRE.MatchString(a) {
+			return "", nil, errors.New("migrate arg")
+		}
+	}
+	return argv[0], argv[1:], nil
 }
 
 // Limits bound the scan of a hostile archive.

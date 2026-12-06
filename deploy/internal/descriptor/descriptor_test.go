@@ -228,3 +228,37 @@ func TestHealthPathCannotTraverse(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateArgvForms(t *testing.T) {
+	with := func(v string) (Descriptor, error) {
+		m := good()
+		m["union.migrate"] = v
+		return FromLabels(m, 256)
+	}
+	d, err := with(`["/app/migrate","up","--target=latest"]`)
+	if err != nil || d.Migrate != "/app/migrate" || !slices.Equal(d.MigrateArgs, []string{"up", "--target=latest"}) {
+		t.Fatalf("%+v %v", d, err)
+	}
+	if d, err = with(`/app/migrate`); err != nil || d.Migrate != "/app/migrate" || len(d.MigrateArgs) != 0 {
+		t.Fatalf("plain path: %+v %v", d, err)
+	}
+	for name, v := range map[string]string{
+		"empty array":      `[]`,
+		"not strings":      `["/app/migrate", 5]`,
+		"relative path":    `["migrate","up"]`,
+		"traversal":        `["/app/../x"]`,
+		"space in arg":     `["/app/migrate","a b"]`,
+		"shell in arg":     `["/app/migrate","$(id)"]`,
+		"quote in arg":     `["/app/migrate","\"x\""]`,
+		"empty arg":        `["/app/migrate",""]`,
+		"too many args":    `["/app/migrate","1","2","3","4","5","6","7","8","9"]`,
+		"trailing data":    `["/app/migrate"] x`,
+		"object":           `{"a":1}`,
+		"long arg":         `["/app/migrate","` + strings.Repeat("a", 129) + `"]`,
+		"path with a flag": `/app/migrate up`,
+	} {
+		if _, err := with(v); err == nil {
+			t.Errorf("%s accepted: %s", name, v)
+		}
+	}
+}

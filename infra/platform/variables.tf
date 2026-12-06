@@ -88,3 +88,9 @@ variable "image_retention_days" {
   type        = number
   default     = 30
 }
+
+variable "backup_retention_days" {
+  description = "Database backups older than this are deleted from the backups container."
+  type        = number
+  default     = 35
+}

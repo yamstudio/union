@@ -1,0 +1,64 @@
+name: Deploy to union
+description: >
+  Uploads an image archive and deploys it (or rolls back, or reports status) with the job's own OIDC identity. The job must set
+  `environment:` to the one the app's deploy identity trusts and `permissions: id-token: write`. Pin this action to a commit sha.
+inputs:
+  command:
+    description: deploy, rollback or status
+    default: deploy
+  archive:
+    description: Path of the gzip docker-archive to deploy (command deploy)
+    default: ''
+  tenant-id:
+    description: Entra tenant id
+    required: true
+  client-id:
+    description: Application (client) id of the app's deploy identity
+    required: true
+  api-audience:
+    description: The deploy API's audience, for example api://<api name>
+    required: true
+  deploy-url:
+    description: https://union.<domain>
+    required: true
+  images-url:
+    description: https URL of the images container (the platform's images_url output; command deploy)
+    default: ''
+  tag:
+    description: Tag part of the blob name; defaults to the commit sha
+    default: ''
+  env:
+    description: JSON object of environment variables for the app
+    default: '{}'
+  wait-seconds:
+    description: How long to wait for the deployment
+    default: '900'
+outputs:
+  sha256:
+    description: sha256 of the archive the platform now runs
+    value: ${{ steps.run.outputs.sha256 }}
+  job:
+    description: The deployment job id
+    value: ${{ steps.run.outputs.job }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        UNION_TENANT_ID: ${{ inputs.tenant-id }}
+        UNION_CLIENT_ID: ${{ inputs.client-id }}
+        UNION_API_AUDIENCE: ${{ inputs.api-audience }}
+        UNION_DEPLOY_URL: ${{ inputs.deploy-url }}
+        UNION_IMAGES_URL: ${{ inputs.images-url }}
+        UNION_TAG: ${{ inputs.tag }}
+        UNION_ENV: ${{ inputs.env }}
+        UNION_WAIT_SECONDS: ${{ inputs.wait-seconds }}
+        COMMAND: ${{ inputs.command }}
+        ARCHIVE: ${{ inputs.archive }}
+      run: |
+        case "$COMMAND" in
+          deploy) "$GITHUB_ACTION_PATH/../../../ops/deploy-client/deploy.sh" deploy "$ARCHIVE" ;;
+          rollback | status) "$GITHUB_ACTION_PATH/../../../ops/deploy-client/deploy.sh" "$COMMAND" ;;
+          *) echo "::error::command must be deploy, rollback or status"; exit 1 ;;
+        esac

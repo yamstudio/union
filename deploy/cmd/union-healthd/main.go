@@ -22,6 +22,7 @@ import (
 	"yamstudio.unicorn/deploy/internal/audit"
 	"yamstudio.unicorn/deploy/internal/config"
 	"yamstudio.unicorn/deploy/internal/health"
+	"yamstudio.unicorn/deploy/internal/host"
 	"yamstudio.unicorn/deploy/internal/state"
 )
 
@@ -91,6 +92,8 @@ func main() {
 	confPath := flag.String("config", "/etc/union/deploy.conf", "configuration file")
 	status := flag.String("status", "/run/union/health", "status file")
 	stateDir := flag.String("state", "/var/lib/union/state", "state directory")
+	dbCap := flag.Int("db-cap-mib", 5120, "one namespace's database size; at the cap its role stops being able to log in (0: no check)")
+	dataCap := flag.Int("data-cap-mib", 5120, "one namespace's data directory; over the cap it is reported, and the next deployment refuses (0: no check)")
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	cfg, err := config.Load(*confPath)
@@ -142,6 +145,27 @@ func main() {
 			continue
 		}
 		checks = append(checks, health.App(l, filepath.Join("/run/apps", l, "app.sock"), rec.Desc.HealthPath, l+"."+cfg.Domain))
+	}
+	if (*dbCap > 0 || *dataCap > 0) && len(names) > 0 {
+		sys, err := host.New(host.Defaults(cfg.Domain, host.OSExec{}))
+		if err != nil {
+			log.Error("host", "err", err.Error())
+		} else {
+			for _, l := range names {
+				rec, ok, _ := st.Load(labels[l])
+				if !ok || rec.Current == "" {
+					continue
+				}
+				if *dbCap > 0 && rec.Desc.Database == "postgres" {
+					checks = append(checks, health.Quota("database size "+l, func(c context.Context) (int64, error) { return sys.DatabaseSize(c, l) },
+						int64(*dbCap)<<20, 0.9, func(c context.Context, hold bool) error { return sys.SetLogin(c, l, !hold) }))
+				}
+				if *dataCap > 0 {
+					checks = append(checks, health.Quota("data size "+l, func(c context.Context) (int64, error) { _, d, err := sys.Usage(c, l); return d, err },
+						int64(*dataCap)<<20, 0.9, func(context.Context, bool) error { return nil }))
+				}
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

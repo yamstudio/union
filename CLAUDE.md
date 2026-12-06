@@ -28,11 +28,12 @@ As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of 
 - `README.md`: one sentence.
 - `docs/PROBLEM.md`, `docs/OPTIONS.md`: the problem statement and the options survey. `docs/NAMING.md`: union versus Unicorn.
 - `.vscode/union.code-workspace`: the VS Code workspace.
-- `docs/DESIGN.md`: the platform and per-app design (decisions, risks, spikes, remaining work). `docs/RUNBOOK.md`: the owner's one-time bring-up steps, in order, with placeholders only.
+- `docs/DESIGN.md`: the platform and per-app design (decisions, risks, spikes, remaining work). `docs/RUNBOOK.md`: the owner's one-time bring-up steps, in order, with placeholders only. `docs/APP-CONTRACT.md`: what an app must be and gets (the tenant-facing interface).
 - `scripts/check-no-data.zsh` (the data guard), `scripts/setup-hooks.zsh`, `scripts/test.zsh`; `.githooks/pre-commit`; `tests/*.test.zsh`.
 - `.github/workflows/ci.yml` (jobs `guard`, `deploy`, `terraform`), `.github/workflows/release.yml` (on `v*` tags: builds the arm64 binaries and their sha256 values), `.github/dependabot.yml`; `ops/release/build-binaries.sh`.
 - `ops/converge/`: `converge.sh` (bash, runs on the VM), `build-bundle.zsh`, `test-container.zsh` (needs rootless Podman and network, about 8 minutes, not in `scripts/test.zsh`), `e2e-api.sh`, `Containerfile.test`, `Containerfile.child`, `Containerfile.app` (the fake tenant image).
-- `deploy/`: the Go module for the deploy service. `cmd/union-deploy-api`, `cmd/union-deploy-helper`, `cmd/union-healthd` are the product; `cmd/e2estub` and `cmd/e2eapp` are test-only. `internal/` holds token, request, api, jobs, ratelimit, blob, descriptor, state, helper, host, ipc, config, identity, health.
+- `deploy/`: the Go module for the deploy service. `cmd/union-deploy-api`, `cmd/union-deploy-helper` (also `backup` and `restore` modes), `cmd/union-healthd` are the product; `cmd/union-contract` is the tenant-side contract check; `cmd/e2estub` and `cmd/e2eapp` are test-only. `internal/` holds token, request, api, jobs, ratelimit, blob, descriptor, state, helper, host, ipc, config, identity, health.
+- `ops/deploy-client/deploy.sh` and `.github/actions/{deploy,contract}`: the tenant-side CI tail and contract check, pinned by commit sha by each app; `tests/deploy-client.test.zsh` tests the script.
 - `infra/identity/`, `infra/platform/`: Terraform layers (state, plans, tfvars and `backend.hcl` are gitignored; only `*.example` files are tracked).
 
 ## Environments

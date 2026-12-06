@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"flag"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -60,6 +61,39 @@ func main() {
 			return
 		}
 		http.StripPrefix("/images", files).ServeHTTP(w, r)
+	})
+
+	// The backups container: create-only PUT (an existing name is a 409, as with If-None-Match), GET with the recorded sha256 header.
+	bdir := filepath.Join(*out, "backups")
+	mux.HandleFunc("/backups/", func(w http.ResponseWriter, r *http.Request) {
+		rel := filepath.Clean("/" + strings.TrimPrefix(r.URL.Path, "/backups/"))
+		p := filepath.Join(bdir, rel)
+		if r.Header.Get("Authorization") != "Bearer "+blobTok || rel == "/" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		switch r.Method {
+		case http.MethodPut:
+			if _, err := os.Stat(p); err == nil {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			if os.MkdirAll(filepath.Dir(p), 0o755) != nil || os.WriteFile(p, b, 0o644) != nil || os.WriteFile(p+".sha256", []byte(r.Header.Get("x-ms-meta-sha256")), 0o644) != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			b, err := os.ReadFile(p)
+			if err != nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			sum, _ := os.ReadFile(p + ".sha256")
+			w.Header().Set("x-ms-meta-sha256", string(sum))
+			_, _ = w.Write(b)
+		}
 	})
 
 	// A throwaway self-signed certificate for 127.0.0.1.
@@ -117,11 +151,13 @@ func main() {
 		"forged_issuer":   with(func(c jwt.MapClaims) { c["iss"] = "https://login.example.com/other/v2.0" }),
 		"forged_role":     with(func(c jwt.MapClaims) { c["roles"] = []string{"reader"} }),
 		"forged_expired":  with(func(c jwt.MapClaims) { c["exp"] = now.Add(-time.Hour).Unix() }),
-		"forged_user":     with(func(c jwt.MapClaims) { c["scp"] = "access_as_user"; delete(c, "idtyp") }),
-		"forged_none":     none(),
-		"forged_hs256":    sign(jwt.SigningMethodHS256, key.N.Bytes(), "k1", claims(*oidA)),
-		"forged_key":      sign(jwt.SigningMethodRS256, other, "k1", claims(*oidA)),
-		"forged_kid":      sign(jwt.SigningMethodRS256, key, "nope", claims(*oidA)),
+		// idtyp is an optional claim: a token without it is still valid for an identity that holds the role.
+		"no_idtyp":     with(func(c jwt.MapClaims) { delete(c, "idtyp") }),
+		"forged_user":  with(func(c jwt.MapClaims) { c["scp"] = "access_as_user"; delete(c, "idtyp") }),
+		"forged_none":  none(),
+		"forged_hs256": sign(jwt.SigningMethodHS256, key.N.Bytes(), "k1", claims(*oidA)),
+		"forged_key":   sign(jwt.SigningMethodRS256, other, "k1", claims(*oidA)),
+		"forged_kid":   sign(jwt.SigningMethodRS256, key, "nope", claims(*oidA)),
 	}
 	td := filepath.Join(*out, "tok")
 	must(os.MkdirAll(td, 0o700))

@@ -33,6 +33,18 @@ variable "edge_container_id" {
   type        = string
 }
 
+variable "backups_container_id" {
+  description = "Resource manager id of the backups container: the platform layer's backups_container_id output. Leave null to grant the host nothing there (no offsite backup)."
+  type        = string
+  default     = null
+}
+
+variable "image_writer_role_name" {
+  description = "Name of the custom write-only role (create and overwrite blobs, no read, no delete): the platform layer's image_writer_role_name output. Needed when backups_container_id is set."
+  type        = string
+  default     = null
+}
+
 variable "github_repository" {
   description = "The repository whose release workflow publishes the host binaries, as <owner>/<repo>. Supplied in the gitignored tfvars."
   type        = string

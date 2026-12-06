@@ -19,6 +19,7 @@ type Config struct {
 	JWKSURL          string // the tenant's signing keys
 	Audiences        []string
 	ImagesURL        string // https URL of the images container
+	BackupsURL       string // optional: https URL of the backups container (empty: no offsite backup)
 	Domain           string // public wildcard domain
 	IdentityEndpoint string // optional: instance metadata token endpoint
 	Listen           string // loopback address the parser listens on
@@ -69,7 +70,7 @@ func Read(r io.Reader) (Config, error) {
 
 // Parse validates a key map.
 func Parse(kv map[string]string) (Config, error) {
-	known := map[string]bool{"tenant": true, "audience-uri": true, "audience-id": true, "images-url": true, "domain": true, "login-url": true, "identity-endpoint": true, "listen": true}
+	known := map[string]bool{"tenant": true, "audience-uri": true, "audience-id": true, "images-url": true, "backups-url": true, "domain": true, "login-url": true, "identity-endpoint": true, "listen": true}
 	for k := range kv {
 		if !known[k] {
 			return Config{}, fmt.Errorf("config: unknown key %s", k)
@@ -96,6 +97,12 @@ func Parse(kv map[string]string) (Config, error) {
 		return c, errors.New("config: images-url must be https")
 	}
 	c.ImagesURL = kv["images-url"]
+	if v := kv["backups-url"]; v != "" {
+		if !httpsRE.MatchString(v) || strings.HasSuffix(v, "/") {
+			return c, errors.New("config: backups-url must be https")
+		}
+		c.BackupsURL = v
+	}
 	if !domainRE.MatchString(kv["domain"]) {
 		return c, errors.New("config: domain")
 	}

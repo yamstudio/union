@@ -198,6 +198,14 @@ resource "azurerm_storage_container" "edge" {
   container_access_type = "private"
 }
 
+# Offsite copies of every app database, written by the host (create only: no overwrite, no delete) and read back only by a restore the
+# owner starts. Versioning and the retention rule below keep history; the host identity's grants are assigned in the identity layer.
+resource "azurerm_storage_container" "backups" {
+  name                  = "backups"
+  storage_account_id    = azurerm_storage_account.main.id
+  container_access_type = "private"
+}
+
 resource "azurerm_storage_container" "state_identity" {
   name                  = "tfstate-identity"
   storage_account_id    = azurerm_storage_account.main.id
@@ -243,6 +251,25 @@ resource "azurerm_storage_management_policy" "images" {
       }
       version {
         delete_after_days_since_creation = var.image_retention_days
+      }
+    }
+  }
+
+  # Backups expire after their retention, counted from creation (the daily ones replace them). A storage account has one policy, so
+  # this is a second rule of the same resource.
+  rule {
+    name    = "expire-backups"
+    enabled = true
+    filters {
+      prefix_match = ["backups/"]
+      blob_types   = ["blockBlob"]
+    }
+    actions {
+      base_blob {
+        delete_after_days_since_modification_greater_than = var.backup_retention_days
+      }
+      version {
+        delete_after_days_since_creation = var.backup_retention_days
       }
     }
   }

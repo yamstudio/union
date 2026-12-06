@@ -88,6 +88,7 @@ func (f *fakeSys) HasImage(_ context.Context, l, img string) bool {
 	defer f.mu.Unlock()
 	return f.imgs[l+"/"+img]
 }
+func (f *fakeSys) Logs(_ context.Context, l string) string { f.rec("Logs"); return "app said: boom" }
 func (f *fakeSys) Active(_ context.Context, l string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -420,5 +421,55 @@ func TestDownloadsAreCleanedUp(t *testing.T) {
 	r.run(bad)
 	if ents, _ := filepath.Glob(filepath.Join(r.h.Cfg.WorkDir, "*")); len(ents) != 0 {
 		t.Fatalf("leftover downloads: %v", ents)
+	}
+}
+
+func TestStatusReportsCurrentAndPreviousByHash(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	if st, err := r.h.Status(ctx, nsA); err != nil || st.Current != nil || st.Running {
+		t.Fatalf("unknown namespace: %+v %v", st, err)
+	}
+	j1 := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
+	if err, _ := r.run(j1); err != nil {
+		t.Fatal(err)
+	}
+	st, err := r.h.Status(ctx, nsA)
+	if err != nil || st.Current == nil || st.Current.SHA256 != j1.Request.SHA256 || st.Previous != nil || !st.Running {
+		t.Fatalf("after one deploy: %+v %v", st, err)
+	}
+	j2 := r.put(t, nsA, labels("tasks", "none"), "v2", "2")
+	if err, _ := r.run(j2); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = r.h.Status(ctx, nsA)
+	if st.Current.SHA256 != j2.Request.SHA256 || st.Previous == nil || st.Previous.SHA256 != j1.Request.SHA256 {
+		t.Fatalf("after two: %+v", st)
+	}
+	// A rollback with no job id swaps them, and the status says so.
+	if err, seen := r.run(jobs.Job{ID: "rb", NS: nsA, Rollback: true}); err != nil || last(seen) != jobs.Healthy {
+		t.Fatalf("%v %v", err, seen)
+	}
+	st, _ = r.h.Status(ctx, nsA)
+	if st.Current.SHA256 != j1.Request.SHA256 || st.Previous.SHA256 != j2.Request.SHA256 {
+		t.Fatalf("after rollback: %+v", st)
+	}
+	// Another namespace sees nothing of it.
+	if other, _ := r.h.Status(ctx, nsB); other.Current != nil {
+		t.Fatalf("leaked: %+v", other)
+	}
+}
+
+func TestAFailedStartHandsTheAppOutputToTheJobLog(t *testing.T) {
+	r := newRig(t)
+	j := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
+	r.sys.fail["Start"] = errors.New("start failed")
+	var got []string
+	ctx := jobs.WithLog(context.Background(), func(s string) { got = append(got, s) })
+	if err := r.h.Run(ctx, j, func(jobs.State, string) {}); err == nil {
+		t.Fatal("a failed first start must fail the job")
+	}
+	if strings.Join(got, "|") != "app said: boom" {
+		t.Fatalf("log %v", got)
 	}
 }

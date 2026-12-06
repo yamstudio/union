@@ -200,3 +200,28 @@ func FailureBurst(name string, count func(context.Context) (int, error), thresho
 		return Result{Name: name, OK: n < threshold, Detail: fmt.Sprintf("%d failures recently", n)}
 	}
 }
+
+// Quota holds one namespace to its size cap between deployments. measure returns the bytes in use; at or over capBytes the namespace is
+// held (hold(true)), and once it is back under release*capBytes it is let go (hold(false)); in between nothing changes, so a namespace
+// does not flap at the line. Never fatal: it degrades only the namespace it holds. Detail is for the operator log.
+func Quota(name string, measure func(context.Context) (int64, error), capBytes int64, release float64, hold func(context.Context, bool) error) Check {
+	return func(ctx context.Context) Result {
+		n, err := measure(ctx)
+		if err != nil {
+			return Result{Name: name, Detail: "cannot measure"}
+		}
+		pct := float64(n) / float64(capBytes) * 100
+		switch {
+		case n >= capBytes:
+			if err := hold(ctx, true); err != nil {
+				return Result{Name: name, Detail: fmt.Sprintf("%.0f%% of the cap, and the hold failed", pct)}
+			}
+			return Result{Name: name, Detail: fmt.Sprintf("%.0f%% of the cap: held", pct)}
+		case float64(n) < release*float64(capBytes):
+			if err := hold(ctx, false); err != nil {
+				return Result{Name: name, Detail: "release failed"}
+			}
+		}
+		return Result{Name: name, OK: true, Detail: fmt.Sprintf("%.0f%% of the cap", pct)}
+	}
+}

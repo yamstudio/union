@@ -2,7 +2,7 @@
 # Test driver for the converge container test: calls the deploy API of the e2ed harness with a test token (a file in /tmp/tok).
 #   e2e-api.sh call <token|none> <METHOD> <path> [json]   print "<http code> <body>"
 #   e2e-api.sh deploy <token> <json>                      POST a deployment, wait for it to end, print "<state> <id>"
-#   e2e-api.sh rollback <token> <id>                      POST a rollback of <id>'s namespace, wait, print "<state> <id>"
+#   e2e-api.sh rollback <token>                           POST /v1/rollback (no id: the previous version), wait, print "<state> <id>"
 set -euo pipefail
 # Through the real edge: the per-zone client certificate and the public host name, as the CDN would.
 api=https://union.example.com
@@ -42,6 +42,6 @@ start() { # start <token> <METHOD> <path> [json]: expect 202 and wait
 case ${1:-} in
   call) shift; call "$@" ;;
   deploy) start "$2" POST /v1/deployments "$3" ;;
-  rollback) start "$2" POST "/v1/deployments/$3/rollback" ;;
+  rollback) start "$2" POST /v1/rollback ;;
   *) echo "usage: e2e-api.sh call|deploy|rollback ..." >&2; exit 2 ;;
 esac

@@ -1,0 +1,104 @@
+# App contract
+
+What an app must be, and what it gets, to run on union. This is the whole interface: an app onboards itself and nothing changes on the union side. `DESIGN.md` says why; this file says what to build. Examples use placeholders (`example.com`, `<label>`).
+
+## 1. The image
+
+One OCI image, one web process. It is delivered as a **gzip-compressed docker-archive with exactly one image in it**:
+
+```
+podman build -t app:ci .
+podman save --format docker-archive app:ci | gzip > app.tar.gz
+```
+
+Not `--format oci-archive`, not a directory format, and not a multi-arch manifest list: the platform scans the archive without extracting it and reads the one image configuration it finds. Build for the host's architecture (arm64 today; see `DESIGN.md` section 3.1).
+
+## 2. The descriptor (image labels)
+
+Every key is a label named `union.<key>`. Anything else under `union.` is refused, so a typo cannot silently weaken a setting.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `label` | yes | The hostname label (`<label>.<domain>`) and the unix user. `^[a-z][a-z0-9-]{1,23}$`; not `union`, `deploy`, `www`, `health`, `admin`, `api`, `mail`, `public`, `postgres`, `template0`, `template1`. First deploy claims it for the identity that made it; another identity is refused. |
+| `database` | yes | `postgres` or `none`. |
+| `port-kind` | no | Only `unix`, which is the contract. |
+| `health-path` | no | Default `/health`. Must answer **200** with no sign-in. `^/[A-Za-z0-9._~/-]{0,64}$`, no `..`, no `//`. A redirect is not healthy. |
+| `memory` | no | MiB, default 256, clamped to the platform maximum. |
+| `migrate` | no | The migration executable, run once per deployment before the new version starts (see section 5). An absolute path, or a JSON array `["/path","arg",...]` for arguments. |
+| `public-paths` | no | Validated and recorded, **not enforced by union** (see `DESIGN.md` section 3.3). Do not rely on it. |
+
+## 3. What the app is given
+
+Run read-only, all capabilities dropped, no new privileges, memory and process limits, as its own unix user (`--userns=keep-id`, umask 0007). Writable: `/tmp` (64 MiB tmpfs) and `/data` (persistent). The flags are in `internal/host`'s `containerArgs`, the single place that builds them; `union-contract` (section 8) runs an image under exactly those flags.
+
+| Variable | Value |
+|---|---|
+| `APP_SOCKET` | `/run/app/app.sock`: listen for HTTP here. No TCP port exists. |
+| `APP_DATA` | `/data`, persistent, private to the app. |
+| `APP_PUBLIC_URL` | `https://<label>.<domain>`: the app's own public address. |
+| `PGHOST`, `PGUSER`, `PGDATABASE` | With `database=postgres`: the socket directory, the role and the database (both named like the label). No password: authentication is by the kernel's peer uid over the unix socket. |
+| `APP_*`, `ASPNETCORE_*`, `DOTNET_*` | The `env` map of the deployment (section 6). |
+
+The platform's variables (`APP_SOCKET`, `APP_DATA`, `APP_PUBLIC_URL`, `ASPNETCORE_URLS`, `ASPNETCORE_HTTP_PORTS`, `ASPNETCORE_HTTPS_PORTS`, `DOTNET_STARTUP_HOOKS`, `ASPNETCORE_HOSTINGSTARTUPASSEMBLIES`, `DOTNET_ADDITIONAL_DEPS`) cannot be set through `env`, in any capitalisation.
+
+## 4. Requests arrive from the edge
+
+TLS ends at the CDN and the edge; the app sees plain HTTP on its socket with:
+
+- `Host: <label>.<domain>` and `X-Forwarded-Proto: https`. Trust these (and only these) from the socket; drop app-level HTTPS redirection.
+- **The client address**, in `X-Real-IP` and as the entire `X-Forwarded-For`. The edge takes the address the CDN appended (the last entry) and discards anything the client put before it, so a client cannot forge it. Use it for rate limits and logs.
+- Cookies and the like unchanged. The app does its own sign-in (Entra); union provides none.
+
+## 5. The database and the migration
+
+- Postgres is one database and one role per app, reachable only over the unix socket (`PGHOST`). The role owns the database; no other app's database, role or session is visible (catalogs and statistics views are closed to app roles).
+- Before each migration the platform dumps the database. If `migrate` is set, it runs `podman run --network=none` with the same flags as the app, `--entrypoint=<path>` and the arguments as separate words, once per deployment, before the new version starts. It must be **safe to repeat** and **additive** (the old version must run on the new schema; rollback does not undo migrations). A non-zero exit fails the deployment and the previous version keeps running. What the migration prints is returned to the owner through the job log (section 7), so print what a failure needs, and nothing secret.
+- Size: a database at its cap (5 GiB by default) has its role stopped from logging in until it is back under 90%; the data directory is checked at deploy time and by the same cap. Stay well below them.
+
+## 6. Deploying
+
+The pipeline is: get an Entra token for the app's deploy identity from the job's OIDC token, upload the archive to `<images url>/<identity object id>/<tag>-<sha256>.tar.gz` (the identity may write only under its own prefix, cannot read, list or delete), call `POST /v1/deployments` with `{"blob":"<that name>","sha256":"<hash>","env":{...}}`, poll `GET /v1/deployments/{id}` to `healthy`, then confirm with `GET /v1/status` that `current.sha256` is the archive you built.
+
+`ops/deploy-client/deploy.sh` does all of it; `.github/actions/deploy` wraps it as a composite action (pin it by commit sha; the job needs `permissions: id-token: write` and the `environment:` the deploy identity trusts):
+
+```yaml
+- uses: <owner>/<repo>/.github/actions/deploy@<commit sha>
+  with:
+    archive: app.tar.gz
+    tenant-id: ${{ vars.TENANT_ID }}
+    client-id: ${{ vars.DEPLOY_CLIENT_ID }}
+    api-audience: api://<name>
+    deploy-url: https://union.<domain>
+    images-url: https://<account host>/<images container>
+    env: '{"APP_EXAMPLE":"value"}'
+```
+
+`env` holds non-secret configuration only: no secret is part of the contract (`DESIGN.md` section 3.3).
+
+## 7. What the API returns
+
+Every refusal is an empty body with a bare status (401, 400, 404, 409, 429): the caller learns nothing about why. A deployment's job ends `healthy`, `failed` or `rolled-back` (a new version that did not become healthy is replaced by the previous one).
+
+| Request | Answer |
+|---|---|
+| `POST /v1/deployments` | 202 and `{"id","state"}`; 409 while one is running. |
+| `GET /v1/deployments/{id}` | `{"id","state","reason"}`, only for your own namespace. |
+| `GET /v1/deployments/{id}/log` | Plain text: the last lines of the migration and start output, and the app's journal tail when the new version failed to start. Printable ASCII, at most 16 KiB, only for your own namespace. |
+| `GET /v1/status` | `{"current":{"sha256"},"previous":{"sha256"},"running"}`. |
+| `POST /v1/rollback` | 202 and a job id: swap to the previous version (no id, no body). A second call swaps back. |
+
+A deployment restarts the app in place, so it is briefly unavailable; there is no overlap of old and new.
+
+## 8. Test before deploying
+
+`deploy/cmd/union-contract` runs an archive the way the platform will: the same descriptor validation, the exact container flags, a throwaway Postgres on a socket, the migration twice, then the app and its health path over `APP_SOCKET`. It needs rootless podman (and Go to build it):
+
+```
+cd deploy && go run ./cmd/union-contract [-env-file FILE] app.tar.gz
+```
+
+`.github/actions/contract` runs it in CI. It stands in for the platform's checks, not for the platform: the app runs as the invoking user, the throwaway Postgres trusts the socket (the platform uses peer authentication), and no firewall or quota applies.
+
+## 9. Backups and recovery
+
+If the owner enabled offsite backup, every database is copied daily and can be restored by the owner (`RUNBOOK.md`). An app that cannot lose a day of data keeps its own export. A recreated deploy identity is a new namespace: keep `prevent_destroy` on it (`DESIGN.md` section 3.3).

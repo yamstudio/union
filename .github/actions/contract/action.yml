@@ -1,0 +1,24 @@
+name: Check an image against the union app contract
+description: >
+  Runs the image under the platform's exact container flags against a throwaway Postgres: descriptor validation, the migration twice,
+  the app and its health path over $APP_SOCKET. Needs rootless podman and Go on the runner (both are on ubuntu-latest). Pin to a commit sha.
+inputs:
+  archive:
+    description: Path of the gzip docker-archive (podman save --format docker-archive IMAGE | gzip > app.tar.gz)
+    required: true
+  env-file:
+    description: Optional file of KEY=VALUE lines the app will be deployed with
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ARCHIVE: ${{ inputs.archive }}
+        ENV_FILE: ${{ inputs.env-file }}
+      run: |
+        args=()
+        if [ -n "$ENV_FILE" ]; then args+=(-env-file "$ENV_FILE"); fi
+        archive=$(realpath "$ARCHIVE")
+        cd "$GITHUB_ACTION_PATH/../../../deploy"
+        go run ./cmd/union-contract "${args[@]}" "$archive"

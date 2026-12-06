@@ -24,6 +24,9 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "backup" || os.Args[1] == "restore") {
+		os.Exit(backupMain())
+	}
 	confPath := flag.String("config", "/etc/union/deploy.conf", "configuration file")
 	sock := flag.String("socket", "/run/union/helper.sock", "socket to listen on")
 	stateDir := flag.String("state", "/var/lib/union/state", "state directory (label table and last-good records)")
@@ -99,4 +102,65 @@ func main() {
 	if err := srv.Serve(context.WithoutCancel(ctx), l); err != nil {
 		die("serve", err)
 	}
+}
+
+// backupMain serves `backup` (every namespace database to the backups container) and `restore <label> <label>/<timestamp>.dump`. Both
+// run as root on the host, from a timer or by the owner through the platform's run-command; neither opens a socket.
+func backupMain() int {
+	mode := os.Args[1]
+	fs := flag.NewFlagSet(mode, flag.ExitOnError)
+	confPath := fs.String("config", "/etc/union/deploy.conf", "configuration file")
+	stateDir := fs.String("state", "/var/lib/union/state", "state directory")
+	work := fs.String("work", "/var/lib/union/work", "scratch directory")
+	_ = fs.Parse(os.Args[2:])
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	cfg, err := config.Load(*confPath)
+	if err != nil {
+		log.Error("config refused", "err", err.Error())
+		return 1
+	}
+	if cfg.BackupsURL == "" {
+		log.Error("no backups-url in the configuration: offsite backup is not enabled")
+		return 1
+	}
+	st, err := state.Open(*stateDir)
+	if err != nil {
+		log.Error("state", "err", err.Error())
+		return 1
+	}
+	if err := os.MkdirAll(*work, 0o700); err != nil {
+		log.Error("work dir", "err", err.Error())
+		return 1
+	}
+	sys, err := host.New(host.Defaults(cfg.Domain, host.OSExec{}))
+	if err != nil {
+		log.Error("host layer", "err", err.Error())
+		return 1
+	}
+	id := &identity.Source{Endpoint: cfg.IdentityEndpoint}
+	b := &helper.Backup{Sys: sys, State: st, Blob: &blob.Client{Base: cfg.BackupsURL, Token: id.Token, MaxBytes: 20 << 30}, Work: *work, Log: log}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Hour)
+	defer cancel()
+	switch mode {
+	case "backup":
+		if fs.NArg() != 0 {
+			log.Error("usage: union-deploy-helper backup")
+			return 2
+		}
+		err = b.Run(ctx)
+	default:
+		if fs.NArg() != 2 {
+			log.Error("usage: union-deploy-helper restore LABEL LABEL/TIMESTAMP.dump")
+			return 2
+		}
+		err = b.Restore(ctx, fs.Arg(0), fs.Arg(1))
+	}
+	if err != nil {
+		log.Error(mode+" failed", "err", err.Error())
+		return 1
+	}
+	log.Info(mode + " finished")
+	return 0
 }
