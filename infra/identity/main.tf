@@ -13,6 +13,14 @@ resource "azuread_application" "api" {
     requested_access_token_version = 2
   }
 
+  # idtyp is an optional claim: ask for it so an app token says so. The deploy service also accepts a token that lacks it (the role
+  # is only ever issued to app identities), so this is belt and braces, not a dependency.
+  optional_claims {
+    access_token {
+      name = "idtyp"
+    }
+  }
+
   app_role {
     id                   = random_uuid.deploy_role.result
     allowed_member_types = ["Application"] # app-only callers, never users
@@ -39,6 +47,35 @@ resource "azurerm_role_assignment" "host_images_read" {
 
 resource "azurerm_role_assignment" "host_edge_read" {
   scope                = var.edge_container_id
+  role_definition_name = "Storage Blob Data Reader"
+  principal_id         = var.host_principal_id
+}
+
+# Offsite backup (optional). The host creates backups with the write-only role (no read, no delete: it cannot erase history) and may
+# read them back, which a restore the owner starts needs; the host already holds every database in the clear, so reading its own
+# backups adds no exposure. The container is versioned and expires old blobs by a lifecycle rule in the platform layer.
+resource "azurerm_role_assignment" "host_backups_write" {
+  count              = var.backups_container_id == null ? 0 : 1
+  scope              = var.backups_container_id
+  role_definition_id = one(data.azurerm_role_definition.image_writer[*].role_definition_id)
+  principal_id       = var.host_principal_id
+  lifecycle {
+    precondition {
+      condition     = var.image_writer_role_name != null
+      error_message = "image_writer_role_name is required with backups_container_id."
+    }
+  }
+}
+
+data "azurerm_role_definition" "image_writer" {
+  count = var.backups_container_id == null || var.image_writer_role_name == null ? 0 : 1
+  name  = var.image_writer_role_name
+  scope = var.backups_container_id
+}
+
+resource "azurerm_role_assignment" "host_backups_read" {
+  count                = var.backups_container_id == null ? 0 : 1
+  scope                = var.backups_container_id
   role_definition_name = "Storage Blob Data Reader"
   principal_id         = var.host_principal_id
 }

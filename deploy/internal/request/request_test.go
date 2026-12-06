@@ -75,14 +75,28 @@ func TestRefuses(t *testing.T) {
 }
 
 func TestLabels(t *testing.T) {
-	for _, l := range []string{"tasks", "a1", "my-app", "a2345678901234567890123"} {
+	for _, l := range []string{"web-a", "a1", "my-app", "a2345678901234567890123"} {
 		if !ValidLabel(l) {
 			t.Errorf("%q refused", l)
 		}
 	}
-	for _, l := range []string{"", "a", "1abc", "Abc", "a_b", "a.b", "-ab", "union", "deploy", "www", "health", "a234567890123456789012345", "a/b", "ab\n"} {
+	for _, l := range []string{"", "a", "1abc", "Abc", "a_b", "a.b", "-ab", "union", "deploy", "www", "health", "a234567890123456789012345", "a/b", "ab\n", "public", "template0", "template1", "postgres"} {
 		if ValidLabel(l) {
 			t.Errorf("%q accepted", l)
+		}
+	}
+}
+
+func TestEnvKeysCaseAndReservedNames(t *testing.T) {
+	ok := body(oid+"/v1-"+sum+".tar.gz", sum, `,"env":{"DOTNET_gcConcurrent":"0"}`)
+	if _, err := ParseDeployment(strings.NewReader(ok), oid); err != nil {
+		t.Fatalf("mixed-case runtime setting refused: %v", err)
+	}
+	// The platform's own variables stay reserved in any spelling (the .NET configuration reads names case-insensitively).
+	for _, k := range []string{"APP_PUBLIC_URL", "APP_DATA", "APP_SOCKET", "APP_Socket", "ASPNETCORE_urls", "DOTNET_Startup_Hooks"} {
+		b := body(oid+"/v1-"+sum+".tar.gz", sum, `,"env":{"`+k+`":"x"}`)
+		if _, err := ParseDeployment(strings.NewReader(b), oid); err == nil {
+			t.Errorf("%s accepted", k)
 		}
 	}
 }

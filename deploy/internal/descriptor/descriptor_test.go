@@ -11,13 +11,13 @@ import (
 )
 
 func good() map[string]string {
-	return map[string]string{"union.label": "tasks", "union.database": "postgres", "union.health-path": "/health", "union.memory": "512",
+	return map[string]string{"union.label": "web-a", "union.database": "postgres", "union.health-path": "/health", "union.memory": "512",
 		"union.migrate": "/app/migrate", "union.public-paths": "/icon.png,/manifest.webmanifest", "org.example.other": "ignored"}
 }
 
 func TestAcceptsAndClamps(t *testing.T) {
 	d, err := FromLabels(good(), 256)
-	if err != nil || d.Label != "tasks" || d.MemoryMiB != 256 || d.Database != "postgres" || len(d.PublicPaths) != 2 || d.Migrate != "/app/migrate" {
+	if err != nil || d.Label != "web-a" || d.MemoryMiB != 256 || d.Database != "postgres" || len(d.PublicPaths) != 2 || d.Migrate != "/app/migrate" {
 		t.Fatalf("%+v %v", d, err)
 	}
 	d, err = FromLabels(map[string]string{"union.label": "ab", "union.database": "none"}, 256)
@@ -99,7 +99,7 @@ func image(labels map[string]string) []ent {
 
 func TestScanReadsLabels(t *testing.T) {
 	got, err := ScanArchive(bytes.NewReader(archive(t, image(good()))), DefaultLimits)
-	if err != nil || got["union.label"] != "tasks" {
+	if err != nil || got["union.label"] != "web-a" {
 		t.Fatalf("%v %v", got, err)
 	}
 	// manifest before config also works
@@ -149,7 +149,7 @@ func TestScanRefusesHostileArchives(t *testing.T) {
 func TestScanIgnoresSymlinksAndOddNames(t *testing.T) {
 	e := append(image(good()), ent{name: "../../etc/shadow", typ: tar.TypeSymlink}, ent{name: "/abs/path", body: []byte("x")})
 	got, err := ScanArchive(bytes.NewReader(archive(t, e)), DefaultLimits)
-	if err != nil || got["union.label"] != "tasks" {
+	if err != nil || got["union.label"] != "web-a" {
 		t.Fatalf("%v %v", got, err)
 	}
 }
@@ -160,7 +160,7 @@ func FuzzScanArchive(f *testing.F) {
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	cfg, _ := json.Marshal(map[string]any{"config": map[string]any{"Labels": map[string]string{"union.label": "tasks"}}})
+	cfg, _ := json.Marshal(map[string]any{"config": map[string]any{"Labels": map[string]string{"union.label": "web-a"}}})
 	man := []byte(`[{"Config":"` + strings.Repeat("0", 64) + `.json"}]`)
 	for _, e := range []struct {
 		n string
@@ -191,7 +191,7 @@ func FuzzScanArchive(f *testing.F) {
 }
 
 func FuzzFromLabels(f *testing.F) {
-	f.Add("tasks", "postgres", "/health", "512", "/app/migrate", "/icon.png")
+	f.Add("web-a", "postgres", "/health", "512", "/app/migrate", "/icon.png")
 	f.Add("../x", "mysql", "health", "-1", "migrate", "/etc/passwd")
 	f.Fuzz(func(t *testing.T, label, db, health, mem, migrate, public string) {
 		d, err := FromLabels(map[string]string{"union.label": label, "union.database": db, "union.health-path": health, "union.memory": mem,
@@ -225,6 +225,40 @@ func TestHealthPathCannotTraverse(t *testing.T) {
 		l["union.health-path"] = p
 		if _, err := FromLabels(l, 256); err != nil {
 			t.Errorf("%q refused: %v", p, err)
+		}
+	}
+}
+
+func TestMigrateArgvForms(t *testing.T) {
+	with := func(v string) (Descriptor, error) {
+		m := good()
+		m["union.migrate"] = v
+		return FromLabels(m, 256)
+	}
+	d, err := with(`["/app/migrate","up","--target=latest"]`)
+	if err != nil || d.Migrate != "/app/migrate" || !slices.Equal(d.MigrateArgs, []string{"up", "--target=latest"}) {
+		t.Fatalf("%+v %v", d, err)
+	}
+	if d, err = with(`/app/migrate`); err != nil || d.Migrate != "/app/migrate" || len(d.MigrateArgs) != 0 {
+		t.Fatalf("plain path: %+v %v", d, err)
+	}
+	for name, v := range map[string]string{
+		"empty array":      `[]`,
+		"not strings":      `["/app/migrate", 5]`,
+		"relative path":    `["migrate","up"]`,
+		"traversal":        `["/app/../x"]`,
+		"space in arg":     `["/app/migrate","a b"]`,
+		"shell in arg":     `["/app/migrate","$(id)"]`,
+		"quote in arg":     `["/app/migrate","\"x\""]`,
+		"empty arg":        `["/app/migrate",""]`,
+		"too many args":    `["/app/migrate","1","2","3","4","5","6","7","8","9"]`,
+		"trailing data":    `["/app/migrate"] x`,
+		"object":           `{"a":1}`,
+		"long arg":         `["/app/migrate","` + strings.Repeat("a", 129) + `"]`,
+		"path with a flag": `/app/migrate up`,
+	} {
+		if _, err := with(v); err == nil {
+			t.Errorf("%s accepted: %s", name, v)
 		}
 	}
 }

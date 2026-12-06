@@ -7,3 +7,6 @@ edge_container_id   = "<platform output edge_container_id>"
 github_repository   = "<owner>/<repo>"
 # publish_environment = "release" # default
 # github_subject_repository = "<owner>@<owner id>/<repo>@<repo id>" # only if the repository presents immutable OIDC subjects
+# Offsite backup: set both to give the host write (create-only) and read on the backups container.
+# backups_container_id   = "<platform output backups_container_id>"
+# image_writer_role_name = "<platform output image_writer_role_name>"

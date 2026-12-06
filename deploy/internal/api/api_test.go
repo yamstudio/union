@@ -45,6 +45,15 @@ type fakeHelper struct {
 	fail    bool
 	silent  bool
 	panics  bool
+	logText string      // written to the job log by Run, when set
+	status  jobs.Status // answered by Status
+}
+
+func (f *fakeHelper) Status(_ context.Context, ns string) (jobs.Status, error) {
+	if ns != oidA {
+		return jobs.Status{}, nil
+	}
+	return f.status, nil
 }
 
 func (f *fakeHelper) Run(ctx context.Context, j jobs.Job, progress func(jobs.State, string)) error {
@@ -55,6 +64,9 @@ func (f *fakeHelper) Run(ctx context.Context, j jobs.Job, progress func(jobs.Sta
 		panic("boom")
 	}
 	progress(jobs.Loading, "")
+	if f.logText != "" {
+		jobs.Log(ctx, f.logText)
+	}
 	if f.release != nil {
 		select {
 		case <-f.release:
@@ -227,8 +239,11 @@ func TestNamespaceIsolationOnRead(t *testing.T) {
 	if code, out := e.do(t, "GET", "/v1/deployments/"+id, b, ""); code != 404 || out != "" {
 		t.Fatalf("another namespace read a job: %d %q", code, out)
 	}
-	if code, _ := e.do(t, "POST", "/v1/deployments/"+id+"/rollback", b, ""); code != 404 {
-		t.Fatalf("another namespace rolled back a job: %d", code)
+	if code, out := e.do(t, "GET", "/v1/deployments/"+id+"/log", b, ""); code != 404 || out != "" {
+		t.Fatalf("another namespace read a job's log: %d %q", code, out)
+	}
+	if code, out := e.do(t, "GET", "/v1/status", b, ""); code != 200 || strings.Contains(out, sum) {
+		t.Fatalf("another namespace saw a version: %d %q", code, out)
 	}
 	if code, _ := e.do(t, "GET", "/v1/deployments/../../etc", a, ""); code != 404 {
 		t.Fatalf("path trick: %d", code)
@@ -282,14 +297,54 @@ func TestRollbackCreatesARollbackJob(t *testing.T) {
 	_, resp := e.do(t, "POST", "/v1/deployments", a, body(oidA))
 	id := jobID(t, resp)
 	waitState(t, e, a, id, "healthy")
-	code, r2 := e.do(t, "POST", "/v1/deployments/"+id+"/rollback", a, "")
+	code, r2 := e.do(t, "POST", "/v1/rollback", a, "")
 	if code != 202 {
 		t.Fatalf("%d %s", code, r2)
 	}
 	waitState(t, e, a, jobID(t, r2), "healthy")
 	last := e.h.runs[len(e.h.runs)-1]
-	if !last.Rollback || last.Target != id || last.NS != oidA {
+	if !last.Rollback || last.Target != "" || last.NS != oidA {
 		t.Fatalf("%+v", last)
+	}
+	// The old per-job route is gone: no id can name a target.
+	if code, _ := e.do(t, "POST", "/v1/deployments/"+id+"/rollback", a, ""); code != 404 {
+		t.Fatalf("per-job rollback still routed: %d", code)
+	}
+	if code, _ := e.do(t, "POST", "/v1/rollback", "", ""); code != 401 {
+		t.Fatalf("anonymous rollback: %d", code)
+	}
+}
+
+func TestStatusReportsTheRunningVersions(t *testing.T) {
+	h := &fakeHelper{status: jobs.Status{Current: &jobs.Version{SHA256: sum}, Running: true}}
+	e := setup(t, h, nil)
+	code, out := e.do(t, "GET", "/v1/status", e.tok(t, oidA, nil), "")
+	if code != 200 || out != `{"contract":1,"current":{"sha256":"`+sum+`"},"running":true}`+"\n" {
+		t.Fatalf("%d %q", code, out)
+	}
+	if code, _ := e.do(t, "GET", "/v1/status", "", ""); code != 401 {
+		t.Fatalf("anonymous status: %d", code)
+	}
+	if code, _ := e.do(t, "POST", "/v1/status", e.tok(t, oidA, nil), ""); code != 404 {
+		t.Fatalf("wrong method: %d", code)
+	}
+}
+
+func TestJobLogIsPlainTextForTheOwnerOnly(t *testing.T) {
+	e := setup(t, &fakeHelper{logText: "migration failed: no such table\x1b[31m\x00"}, nil)
+	a := e.tok(t, oidA, nil)
+	_, resp := e.do(t, "POST", "/v1/deployments", a, body(oidA))
+	id := jobID(t, resp)
+	waitState(t, e, a, id, "healthy")
+	code, out := e.do(t, "GET", "/v1/deployments/"+id+"/log", a, "")
+	if code != 200 || out != "migration failed: no such table?[31m?" {
+		t.Fatalf("%d %q", code, out)
+	}
+	if code, _ := e.do(t, "GET", "/v1/deployments/"+id+"/log", "", ""); code != 401 {
+		t.Fatalf("anonymous log: %d", code)
+	}
+	if code, _ := e.do(t, "GET", "/v1/deployments/"+strings.Repeat("0", 32)+"/log", a, ""); code != 404 {
+		t.Fatalf("unknown job: %d", code)
 	}
 }
 

@@ -23,8 +23,8 @@ func deployTwice(t *testing.T, r *rig, ns, label, db string) (cur, prev string) 
 
 func TestRecordKeepsTheArchiveOfCurrentAndPrevious(t *testing.T) {
 	r := newRig(t)
-	j1 := r.put(t, nsA, labels("tasks", "none"), "v1", "1")
-	j2 := r.put(t, nsA, labels("tasks", "none"), "v2", "2")
+	j1 := r.put(t, nsA, labels("web-a", "none"), "v1", "1")
+	j2 := r.put(t, nsA, labels("web-a", "none"), "v2", "2")
 	for _, j := range []jobs.Job{j1, j2} {
 		if err, _ := r.run(j); err != nil {
 			t.Fatal(err)
@@ -46,7 +46,7 @@ func TestRecordKeepsTheArchiveOfCurrentAndPrevious(t *testing.T) {
 
 func TestReconcileAfterARebuildBringsEverythingBack(t *testing.T) {
 	r := newRig(t)
-	cur, prev := deployTwice(t, r, nsA, "tasks", "postgres")
+	cur, prev := deployTwice(t, r, nsA, "web-a", "postgres")
 	if err, _ := r.run(r.put(t, nsB, labels("budget", "none"), "b1", "9")); err != nil {
 		t.Fatal(err)
 	}
@@ -57,13 +57,13 @@ func TestReconcileAfterARebuildBringsEverythingBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := r.sys.names()
-	// budget sorts before tasks; the previous image is loaded too (for a rollback) but never started
+	// budget sorts before web-a; the previous image is loaded too (for a rollback) but never started
 	want := "EnsureUser:budget Load Start:" + budget + ":9 Probe:" + budget + " WriteEdge:budget " +
-		"EnsureUser:tasks EnsureDatabase:tasks Load Load Start:" + cur + ":2 Probe:" + cur + " WriteEdge:tasks"
+		"EnsureUser:web-a EnsureDatabase:web-a Load Load Start:" + cur + ":2 Probe:" + cur + " WriteEdge:web-a"
 	if got != want {
 		t.Fatalf("\n got %s\nwant %s", got, want)
 	}
-	if !r.sys.HasImage(context.Background(), "tasks", prev) || !r.sys.HasImage(context.Background(), "tasks", cur) {
+	if !r.sys.HasImage(context.Background(), "web-a", prev) || !r.sys.HasImage(context.Background(), "web-a", cur) {
 		t.Fatal("images not back in the store")
 	}
 	// Nothing was dumped or migrated, and the record is untouched.
@@ -82,19 +82,19 @@ func TestReconcileAfterARebuildBringsEverythingBack(t *testing.T) {
 
 func TestReconcileLeavesAHealthyHostAlone(t *testing.T) {
 	r := newRig(t)
-	deployTwice(t, r, nsA, "tasks", "none")
+	deployTwice(t, r, nsA, "web-a", "none")
 	r.sys.reset()
 	if err := r.h.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := r.sys.names(); got != "EnsureUser:tasks WriteEdge:tasks" {
+	if got := r.sys.names(); got != "EnsureUser:web-a WriteEdge:web-a" {
 		t.Fatalf("a running app was touched: %s", got)
 	}
 }
 
 func TestReconcileRestartsAStoppedServiceWithoutReloadingTheImage(t *testing.T) {
 	r := newRig(t)
-	cur, _ := deployTwice(t, r, nsA, "tasks", "none")
+	cur, _ := deployTwice(t, r, nsA, "web-a", "none")
 	r.sys.mu.Lock()
 	r.sys.up = nil // a reboot that left the user manager's unit down
 	r.sys.mu.Unlock()
@@ -102,7 +102,7 @@ func TestReconcileRestartsAStoppedServiceWithoutReloadingTheImage(t *testing.T) 
 	if err := r.h.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := r.sys.names(), "EnsureUser:tasks Start:"+cur+":2 Probe:"+cur+" WriteEdge:tasks"; got != want {
+	if got, want := r.sys.names(), "EnsureUser:web-a Start:"+cur+":2 Probe:"+cur+" WriteEdge:web-a"; got != want {
 		t.Fatalf("\n got %s\nwant %s", got, want)
 	}
 }
@@ -111,14 +111,14 @@ func TestReconcileRefusesWhatTheStateDoesNotVouchFor(t *testing.T) {
 	cases := map[string]func(r *rig, j jobs.Job){
 		"archive gone from storage": func(r *rig, j jobs.Job) { delete(r.blobs, j.Request.Blob) },
 		"archive replaced": func(r *rig, j jobs.Job) {
-			r.blobs[j.Request.Blob] = makeImage(t, labels("tasks", "none"), "other")
+			r.blobs[j.Request.Blob] = makeImage(t, labels("web-a", "none"), "other")
 		},
 		"archive of another label": func(r *rig, j jobs.Job) {
 			other := r.put(t, nsA, labels("budget", "none"), "x", "1") // a valid archive, stored under its own hash
 			rec, _, _ := r.h.State.Load(nsA)
 			rec.CurBlob, rec.CurSHA = other.Request.Blob, other.Request.SHA256
 			// the id this archive loads to, so only the label check can refuse it
-			rec.Current, _ = r.sys.Load(context.Background(), "tasks", "blob-"+other.Request.SHA256+".tar.gz")
+			rec.Current, _ = r.sys.Load(context.Background(), "web-a", "blob-"+other.Request.SHA256+".tar.gz")
 			if err := r.h.State.Save(nsA, rec); err != nil {
 				t.Fatal(err)
 			}
@@ -141,10 +141,10 @@ func TestReconcileRefusesWhatTheStateDoesNotVouchFor(t *testing.T) {
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			r := newRig(t)
-			if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil {
+			if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1")); err != nil {
 				t.Fatal(err)
 			}
-			j := r.put(t, nsA, labels("tasks", "none"), "v2", "2")
+			j := r.put(t, nsA, labels("web-a", "none"), "v2", "2")
 			if err, _ := r.run(j); err != nil {
 				t.Fatal(err)
 			}
@@ -152,7 +152,7 @@ func TestReconcileRefusesWhatTheStateDoesNotVouchFor(t *testing.T) {
 			r.sys.wipe()
 			r.sys.reset()
 			err := r.h.Reconcile(context.Background())
-			if err == nil || !strings.Contains(err.Error(), "tasks") {
+			if err == nil || !strings.Contains(err.Error(), "web-a") {
 				t.Fatalf("accepted: %v", err)
 			}
 			if got := r.sys.names(); strings.Contains(got, "Start") || strings.Contains(got, "WriteEdge") {
@@ -164,7 +164,7 @@ func TestReconcileRefusesWhatTheStateDoesNotVouchFor(t *testing.T) {
 
 func TestReconcileLoadingADifferentImageIDIsRefused(t *testing.T) {
 	r := newRig(t)
-	deployTwice(t, r, nsA, "tasks", "none")
+	deployTwice(t, r, nsA, "web-a", "none")
 	rec, _, _ := r.h.State.Load(nsA)
 	rec.Current = "img-000000" // the record names an id the archive will not produce
 	if err := r.h.State.Save(nsA, rec); err != nil {
@@ -180,7 +180,7 @@ func TestReconcileLoadingADifferentImageIDIsRefused(t *testing.T) {
 
 func TestReconcileOneBrokenLabelDoesNotStopTheOthers(t *testing.T) {
 	r := newRig(t)
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1")); err != nil {
 		t.Fatal(err)
 	}
 	if err, _ := r.run(r.put(t, nsB, labels("budget", "none"), "b1", "9")); err != nil {
@@ -189,21 +189,21 @@ func TestReconcileOneBrokenLabelDoesNotStopTheOthers(t *testing.T) {
 	budget := r.sys.cur
 	r.sys.wipe()
 	r.sys.reset()
-	// "budget" sorts first: make its start fail, tasks must still come back
+	// "budget" sorts first: make its start fail, web-a must still come back
 	r.sys.fail["Start:"+budget] = errors.New("boom")
 	err := r.h.Reconcile(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "budget") || strings.Contains(err.Error(), "tasks") {
+	if err == nil || !strings.Contains(err.Error(), "budget") || strings.Contains(err.Error(), "web-a") {
 		t.Fatalf("%v", err)
 	}
 	got := r.sys.names()
-	if !strings.Contains(got, "WriteEdge:tasks") || strings.Contains(got, "WriteEdge:budget") {
+	if !strings.Contains(got, "WriteEdge:web-a") || strings.Contains(got, "WriteEdge:budget") {
 		t.Fatalf("%s", got)
 	}
 }
 
 func TestReconcileSkipsAClaimedLabelThatNeverDeployed(t *testing.T) {
 	r := newRig(t)
-	if err := r.h.State.Bind(nsA, "tasks"); err != nil {
+	if err := r.h.State.Bind(nsA, "web-a"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.h.Reconcile(context.Background()); err != nil || r.sys.names() != "" {
@@ -213,7 +213,7 @@ func TestReconcileSkipsAClaimedLabelThatNeverDeployed(t *testing.T) {
 
 func TestReconcileRefusesARecordThatDisagreesWithItsLabel(t *testing.T) {
 	r := newRig(t)
-	deployTwice(t, r, nsA, "tasks", "none")
+	deployTwice(t, r, nsA, "web-a", "none")
 	rec, _, _ := r.h.State.Load(nsA)
 	rec.Desc.Label = "budget"
 	if err := r.h.State.Save(nsA, rec); err != nil {

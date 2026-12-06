@@ -131,7 +131,9 @@ func (v *Validator) Validate(raw string) (Claims, error) {
 	if !slices.Contains(c.Roles, DeployRole) {
 		return Claims{}, deny("role")
 	}
-	if c.Idtyp != "app" || c.Scp != nil {
+	// idtyp is an optional claim in Entra: the identity layer requests it, but a token without it is still an app token when it carries
+	// the app role (only app identities can hold it, the role admits no users) and no delegated scope. A present idtyp must say app.
+	if (c.Idtyp != "" && c.Idtyp != "app") || c.Scp != nil {
 		return Claims{}, deny("not an app-only token")
 	}
 	if !guidRE.MatchString(c.OID) {

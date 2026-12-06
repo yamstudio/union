@@ -38,6 +38,8 @@ type System interface {
 	// on any doubt: the reconcile pass then repeats an idempotent step.
 	HasImage(ctx context.Context, label, image string) bool
 	Active(ctx context.Context, label string) bool
+	// Logs returns the tail of the namespace service's own output (its journal), for the owner of the job that failed to start it.
+	Logs(ctx context.Context, label string) string
 }
 
 // Config holds platform limits.
@@ -90,6 +92,27 @@ func (h *Helper) lock(ns string) *sync.Mutex {
 		h.locks[ns] = &sync.Mutex{}
 	}
 	return h.locks[ns]
+}
+
+// Status reports the versions a namespace runs, from its record, and whether the service is up. A namespace with no record reports
+// nothing running.
+func (h *Helper) Status(ctx context.Context, ns string) (jobs.Status, error) {
+	rec, ok, err := h.State.Load(ns)
+	if err != nil {
+		return jobs.Status{}, err
+	}
+	var st jobs.Status
+	if !ok || rec.Current == "" {
+		return st, nil
+	}
+	if rec.CurSHA != "" {
+		st.Current = &jobs.Version{SHA256: rec.CurSHA}
+	}
+	if rec.Previous != "" && rec.PrevSHA != "" {
+		st.Previous = &jobs.Version{SHA256: rec.PrevSHA}
+	}
+	st.Running = h.Sys.Active(ctx, rec.Label)
+	return st, nil
 }
 
 // Run executes one job. A non-nil error ends the job as failed; progress(RolledBack) means the previous version is running again.
@@ -154,6 +177,7 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 	}
 	progress(jobs.Starting, "")
 	if err := step("switch", h.switchTo(ctx, d, image, j.Request.Env)); err != nil {
+		jobs.Log(ctx, h.Sys.Logs(ctx, d.Label)) // before a restore restarts the unit, so the caller sees why the new image failed
 		if rec.Current != "" {
 			rerr := h.switchTo(ctx, rec.Desc, rec.Current, rec.Env)
 			if step("restore", rerr) == nil {
@@ -256,6 +280,7 @@ func (h *Helper) rollback(ctx context.Context, j jobs.Job, progress func(jobs.St
 	step := h.steps(jobs.Job{ID: j.ID, NS: j.NS, Request: request.Deployment{SHA256: rec.PrevSHA}})
 	progress(jobs.Starting, "")
 	if err := step("switch", h.switchTo(ctx, rec.PrevDesc, rec.Previous, rec.PrevEnv)); err != nil {
+		jobs.Log(ctx, h.Sys.Logs(ctx, rec.Label))
 		if step("restore", h.switchTo(ctx, rec.Desc, rec.Current, rec.Env)) == nil {
 			progress(jobs.RolledBack, "current version restored")
 			return nil

@@ -95,7 +95,35 @@ Apply platform, then identity, then run the converge script (sections 4 and 8). 
 
 Nothing in `~/.config/union/run/` is the only copy of anything you cannot recreate. After section 8 you can delete `client.csr`, the CA serial file, `origin.csr`, `origin.pem`, `client.pem`, `client.key` (the CDN holds its own copy) and `client-ca.key` (it can mint client certificates for your origin and nothing needs it day to day; a rotation replaces the whole CA and `client-ca.pem`). Keep the run script until the next converge; rebuild it from a merged tree. Never delete the two backend files or `private-terms`. Delete the API token at the CDN and remove your temporary role (section 7).
 
-## 11. Renewal and rotation
+## 11. Offsite backup and restore
+
+Backup is optional and off until you turn it on.
+
+1. In the platform layer, apply (it creates the `backups` container and its lifecycle rule; `backup_retention_days` defaults to 35). Note the outputs `backups_container_id`, `backups_url` and `image_writer_role_name`.
+2. In the identity layer's tfvars set `backups_container_id` and `image_writer_role_name` (the example file shows both) and apply: the host identity gets the write-only role (create, no overwrite, no delete) and read on that one container.
+3. Add `export UNION_BACKUPS_URL=<backups_url>` to the converge header (section 4) and run converge. It writes `union-backup.timer` (daily, 03:30 UTC plus up to 20 minutes) and adds `backups-url` to the service configuration.
+4. Check: `az vm run-command invoke ... --scripts 'systemctl start union-backup.service; journalctl -u union-backup --no-pager -n 20'`, then list the container with your own login (grant yourself Storage Blob Data Reader for the duration, as in section 7) and see `<label>/<timestamp>.dump`.
+
+**Restore** (one database, from a backup name as listed in the container):
+
+```
+az vm run-command invoke -g <rg> -n <vm> --command-id RunShellScript \
+  --scripts 'union-deploy-helper restore <label> <label>/<timestamp>.dump'
+```
+
+The helper fetches the blob, checks the sha256 recorded at upload, and restores into that label's database as its own role in one transaction (`--clean --if-exists --no-owner`); a failure leaves the database as it was. Then redeploy the app (or run its rollback pair) so it starts from the restored state. After losing the data disk, deploy each app once first (that recreates its role and an empty database), then restore. The helper binary lives in `/opt/union/bin/`; run-command's PATH may not include it, so use the full path.
+
+## 12. Rebinding a label
+
+A label is bound to the object id of the identity that first deployed it. If an app's deploy identity was recreated (a new object id), its deploys are refused and its data stays with the old id. To move it, on the host (run-command), with the app stopped:
+
+1. Note the label, the old id (the file `/var/lib/union/state/labels/<label>` holds it) and the new id.
+2. Rename the old record to the new id: `mv /var/lib/union/state/ns/<old id>.json /var/lib/union/state/ns/<new id>.json` and write the new id into `/var/lib/union/state/labels/<label>` (`printf %s <new id> > ...`, mode 600). The data, role and unix user are keyed by label and need no change.
+3. In the app's identity layer the blob prefix condition and the role assignment follow the new id on their own. Deploy once to prove it.
+
+Nothing in union is edited, and no list of apps exists: this is private host state, changed by the owner only.
+
+## 13. Renewal and rotation
 
 - **Origin certificate:** `verify` reports the days left. Sign a new CSR (`openssl req` on the host with the same key, or delete the CSR and let converge write a new one), upload `origin.pem`, run converge. A refused replacement leaves the edge serving the old one.
 - **Client certificate:** repeat section 6 with a new CA, upload the new `client-ca.pem` and the new client certificate, and make the CDN side current first or at the same time; converge swaps `client-ca.pem` the same way as the origin certificate.

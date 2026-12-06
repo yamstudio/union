@@ -13,9 +13,9 @@ import (
 
 func TestOldImagesArePrunedKeepingCurrentAndPrevious(t *testing.T) {
 	r := newRig(t)
-	deployTwice(t, r, nsA, "tasks", "none")
+	deployTwice(t, r, nsA, "web-a", "none")
 	r.sys.reset()
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v3", "3")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v3", "3")); err != nil {
 		t.Fatal(err)
 	}
 	rec, _, _ := r.h.State.Load(nsA)
@@ -38,10 +38,10 @@ func TestOldImagesArePrunedKeepingCurrentAndPrevious(t *testing.T) {
 
 func TestAFailedDeploymentPrunesNothingAfterwards(t *testing.T) {
 	r := newRig(t)
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1")); err != nil {
 		t.Fatal(err)
 	}
-	j := r.put(t, nsA, labels("tasks", "none"), "v2", "2")
+	j := r.put(t, nsA, labels("web-a", "none"), "v2", "2")
 	r.sys.fail["Start"] = errors.New("boom")
 	r.sys.reset()
 	r.run(j)
@@ -53,7 +53,7 @@ func TestAFailedDeploymentPrunesNothingAfterwards(t *testing.T) {
 func TestStoreAndDataCapsRefuseOnlyTheDeployment(t *testing.T) {
 	r := newRig(t)
 	r.h.Cfg.StoreCapMiB, r.h.Cfg.DataCapMiB = 10, 20
-	if err, seen := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil || last(seen) != jobs.Healthy {
+	if err, seen := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1")); err != nil || last(seen) != jobs.Healthy {
 		t.Fatalf("%v %v", err, seen)
 	}
 	before, _, _ := r.h.State.Load(nsA)
@@ -63,7 +63,7 @@ func TestStoreAndDataCapsRefuseOnlyTheDeployment(t *testing.T) {
 	} {
 		r.sys.store, r.sys.data = c.store, c.data
 		r.sys.reset()
-		err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v2"+name[:1], "2"))
+		err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v2"+name[:1], "2"))
 		if !errors.Is(err, ErrLimit) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -77,7 +77,7 @@ func TestStoreAndDataCapsRefuseOnlyTheDeployment(t *testing.T) {
 	}
 	// just under the caps is fine
 	r.sys.store, r.sys.data = 9<<20, 20<<20
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v3", "3")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v3", "3")); err != nil {
 		t.Fatalf("under the caps: %v", err)
 	}
 }
@@ -86,7 +86,7 @@ func TestUsageErrorRefusesTheDeployment(t *testing.T) {
 	r := newRig(t)
 	r.h.Cfg.StoreCapMiB = 10
 	r.sys.fail["Usage"] = errors.New("walk")
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err == nil || strings.Contains(r.sys.names(), "Load") {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1")); err == nil || strings.Contains(r.sys.names(), "Load") {
 		t.Fatalf("%v %s", err, r.sys.names())
 	}
 }
@@ -94,7 +94,7 @@ func TestUsageErrorRefusesTheDeployment(t *testing.T) {
 func TestNamespaceCap(t *testing.T) {
 	r := newRig(t)
 	r.h.Cfg.MaxNamespaces = 1
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v1", "1")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v1", "1")); err != nil {
 		t.Fatal(err)
 	}
 	r.sys.reset()
@@ -106,7 +106,7 @@ func TestNamespaceCap(t *testing.T) {
 		t.Fatalf("a label was bound past the cap: %v", l)
 	}
 	// the namespace that is already bound keeps deploying
-	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v2", "2")); err != nil {
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v2", "2")); err != nil {
 		t.Fatalf("existing namespace refused: %v", err)
 	}
 }
@@ -115,7 +115,7 @@ func TestEveryStepIsAuditedWithNamespaceStepAndHash(t *testing.T) {
 	r := newRig(t)
 	var buf bytes.Buffer
 	r.h.Log = slog.New(slog.NewTextHandler(&buf, nil))
-	j := r.put(t, nsA, labels("tasks", "postgres"), "v1", "s3cr3t-value")
+	j := r.put(t, nsA, labels("web-a", "postgres"), "v1", "s3cr3t-value")
 	if err, _ := r.run(j); err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestAFailedStepIsAuditedAsFailed(t *testing.T) {
 	var buf bytes.Buffer
 	r.h.Log = slog.New(slog.NewTextHandler(&buf, nil))
 	r.sys.fail["Dump"] = errors.New("disk full")
-	j := r.put(t, nsA, labels("tasks", "postgres"), "v1", "1")
+	j := r.put(t, nsA, labels("web-a", "postgres"), "v1", "1")
 	r.run(j)
 	out := buf.String()
 	if !strings.Contains(out, "step=dump sha256="+j.Request.SHA256+" outcome=failed") || audit.CountFailures(strings.NewReader(out)) != 1 {

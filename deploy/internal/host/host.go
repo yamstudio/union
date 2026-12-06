@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"yamstudio.unicorn/deploy/internal/descriptor"
+	"yamstudio.unicorn/deploy/internal/jobs"
 	"yamstudio.unicorn/deploy/internal/request"
 )
 
@@ -131,8 +132,9 @@ var (
 	// Absolute path inside the image, as the descriptor validated it.
 	inImageRE = regexp.MustCompile(`^/[A-Za-z0-9._/-]{1,128}$`)
 	healthRE  = regexp.MustCompile(`^/[A-Za-z0-9._~/-]{0,64}$`)
-	envKeyRE  = regexp.MustCompile(`^(APP|ASPNETCORE|DOTNET)_[A-Z0-9_]{1,64}$`)
-	envValRE  = regexp.MustCompile(`^[\x20-\x7e]*$`)
+	// Mixed case after the prefix: some runtime settings are spelled that way (for example DOTNET_gcConcurrent).
+	envKeyRE = regexp.MustCompile(`^(APP|ASPNETCORE|DOTNET)_[A-Za-z0-9_]{1,64}$`)
+	envValRE = regexp.MustCompile(`^[\x20-\x7e]*$`)
 )
 
 // ErrInvalid is returned when a value fails the check at the point of use.
@@ -162,6 +164,14 @@ func okDesc(d descriptor.Descriptor) error {
 	}
 	if d.Migrate != "" && (!inImageRE.MatchString(d.Migrate) || strings.Contains(d.Migrate, "..") || strings.Contains(d.Migrate, "//")) {
 		return invalid("migrate path")
+	}
+	if len(d.MigrateArgs) > descriptor.MaxMigrateArgs || (d.Migrate == "" && len(d.MigrateArgs) > 0) {
+		return invalid("migrate args")
+	}
+	for _, a := range d.MigrateArgs {
+		if !descriptor.MigrateArgRE.MatchString(a) {
+			return invalid("migrate arg")
+		}
 	}
 	return nil
 }
@@ -462,28 +472,100 @@ SELECT format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', :'label') \gexec
 	return nil
 }
 
-// Dump writes a custom-format pg_dump to a root-only file and keeps the newest few. The dump is the rollback point for a bad
-// migration; it is not a backup (same disk, same host).
-func (s *System) Dump(ctx context.Context, label string) error {
+// DatabaseSize returns the bytes the namespace's database holds, as the server counts them.
+func (s *System) DatabaseSize(ctx context.Context, label string) (int64, error) {
+	if err := okLabel(label); err != nil {
+		return 0, err
+	}
+	out, err := s.cfg.Exec.Run(ctx, Cmd{Name: "runuser", Args: []string{"-u", "postgres", "--", "psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-v", "label=" + label, "-f", "-"},
+		Stdin: strings.NewReader("SELECT pg_database_size(:'label');\n")})
+	if err != nil {
+		return 0, fmt.Errorf("psql: %w", err)
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil || n < 0 {
+		return 0, errors.New("host: unexpected database size")
+	}
+	return n, nil
+}
+
+// SetLogin lets the namespace's role log in (true) or stops it (false), ending its sessions. A role that cannot log in cannot write, so
+// this is how a database over its cap is held until someone makes room; the data stays untouched.
+func (s *System) SetLogin(ctx context.Context, label string, allow bool) error {
 	if err := okLabel(label); err != nil {
 		return err
 	}
+	sql := `SELECT format('ALTER ROLE %I NOLOGIN', :'label') WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = :'label') \gexec
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = :'label';
+`
+	if allow {
+		sql = `SELECT format('ALTER ROLE %I LOGIN', :'label') WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = :'label') \gexec
+`
+	}
+	if _, err := s.cfg.Exec.Run(ctx, Cmd{Name: "runuser", Args: []string{"-u", "postgres", "--", "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-v", "label=" + label, "-f", "-"}, Stdin: strings.NewReader(sql)}); err != nil {
+		return fmt.Errorf("psql: %w", err)
+	}
+	return nil
+}
+
+// Dump writes a custom-format pg_dump to a root-only file and keeps the newest few. The dump is the rollback point for a bad
+// migration; it is not a backup (same disk, same host).
+func (s *System) Dump(ctx context.Context, label string) error {
+	_, err := s.DumpFile(ctx, label)
+	return err
+}
+
+// DumpFile is Dump, and returns the path of the dump it wrote (root-only, under the dump directory).
+func (s *System) DumpFile(ctx context.Context, label string) (string, error) {
+	if err := okLabel(label); err != nil {
+		return "", err
+	}
 	dir := filepath.Join(s.cfg.DumpDir, label)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return "", err
 	}
-	name := filepath.Join(dir, time.Now().UTC().Format("20060102T150405.000000000Z")+".dump")
+	name := filepath.Join(dir, time.Now().UTC().Format(DumpTimeFormat)+".dump")
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = s.cfg.Exec.Run(ctx, Cmd{Name: "runuser", Args: []string{"-u", "postgres", "--", "pg_dump", "--format=custom", "--no-password", "--dbname", label}, Stdout: f})
+	// As the superuser, not as the namespace's role: pg_dump reads pg_roles and pg_database, which are closed to app roles so that tenants
+	// cannot list each other (DESIGN section 6), so a dump as the role fails. --no-acl leaves out the grants: a database made from
+	// template1 carries the closed catalogs' changed ACLs, which a restore as the role could not replay, and an app's own database has no
+	// grants beyond its owner. The restore (Restore) is the other way round: as the role, so replayed SQL never runs as the superuser.
+	_, err = s.cfg.Exec.Run(ctx, Cmd{Name: "runuser", Args: []string{"-u", "postgres", "--", "pg_dump", "--format=custom", "--no-password", "--no-acl", "--dbname", label}, Stdout: f})
 	cerr := f.Close()
 	if err != nil || cerr != nil {
 		os.Remove(name)
-		return fmt.Errorf("pg_dump: %v %v", err, cerr)
+		return "", fmt.Errorf("pg_dump: %v %v", err, cerr)
 	}
-	return pruneDumps(dir, s.cfg.KeepDumps)
+	return name, pruneDumps(dir, s.cfg.KeepDumps)
+}
+
+// DumpTimeFormat is the timestamp in a dump's file name (and so in its backup blob name).
+const DumpTimeFormat = "20060102T150405.000000000Z"
+
+// Restore loads a custom-format dump into the namespace's database as the namespace's own role, in one transaction: objects are
+// dropped and recreated, and a failure leaves the database as it was. The app is not stopped; redeploy it afterwards so it starts from
+// the restored state.
+func (s *System) Restore(ctx context.Context, label, dump string) error {
+	if err := okLabel(label); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(dump) || dump != filepath.Clean(dump) || strings.ContainsAny(dump, " \t\n\"'\\$%;") {
+		return invalid("dump path")
+	}
+	f, err := os.Open(dump)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// The dump is read by root and fed on stdin: the namespace role's user has no access to the root-only dump directory.
+	if _, err := s.cfg.Exec.Run(ctx, Cmd{Name: "runuser", Args: []string{"-u", label, "--", "pg_restore", "--no-password", "--host", s.cfg.PGSocketDir, "--dbname", label,
+		"--single-transaction", "--clean", "--if-exists", "--no-owner", "--exit-on-error"}, Stdin: f}); err != nil {
+		return fmt.Errorf("pg_restore: %w", err)
+	}
+	return nil
 }
 
 func pruneDumps(dir string, keep int) error {
@@ -573,7 +655,7 @@ func (s *System) containerArgs(label, image string, d descriptor.Descriptor, env
 		"--volume=" + filepath.Join(s.cfg.AppsDir, label) + ":/data:rw",
 		"--volume=" + filepath.Join(s.cfg.RunDir, label) + ":/run/app:rw",
 		"--env-file=" + envFile,
-		"--env=APP_SOCKET=/run/app/app.sock", "--env=APP_DATA=/data",
+		"--env=APP_SOCKET=/run/app/app.sock", "--env=APP_DATA=/data", "--env=APP_PUBLIC_URL=https://" + label + "." + s.cfg.Domain,
 	}
 	if d.Database == "postgres" {
 		a = append(a, "--volume="+s.cfg.PGSocketDir+":"+s.cfg.PGSocketDir+":ro", "--env=PGHOST="+s.cfg.PGSocketDir, "--env=PGUSER="+label, "--env=PGDATABASE="+label)
@@ -584,6 +666,12 @@ func (s *System) containerArgs(label, image string, d descriptor.Descriptor, env
 		}
 	}
 	return a, nil
+}
+
+// ContainerArgs returns the exact `podman run` flags the platform gives an app (the migration and the unit use the same list). It is
+// exported so a tenant can run its image under them before deploying (cmd/union-contract); it runs nothing.
+func (s *System) ContainerArgs(label, image string, d descriptor.Descriptor, envFile string) ([]string, error) {
+	return s.containerArgs(label, image, d, envFile)
 }
 
 // writeEnv writes the caller's environment as a root-owned file the namespace group can read. Each value was validated to be printable
@@ -630,10 +718,20 @@ func (s *System) Migrate(ctx context.Context, label, image string, d descriptor.
 		return invalid("migrate path")
 	}
 	args := append([]string{"podman", "run", "--rm", "--replace", "--network=none", "--name=union-migrate-" + label}, ca...)
+	// The arguments follow the image: podman hands them to the entrypoint as separate words, and no shell sees them.
 	args = append(args, "--entrypoint="+d.Migrate, image)
+	args = append(args, d.MigrateArgs...)
 	mctx, cancel := context.WithTimeout(ctx, s.cfg.MigrateLimit)
 	defer cancel()
-	if _, err := s.asUser(mctx, a, nil, args...); err != nil {
+	out, err := s.asUser(mctx, a, nil, args...)
+	// What the migration printed goes to the caller of this job (and to nobody else), whether it passed or not.
+	var ee *ExecError
+	if errors.As(err, &ee) {
+		jobs.Log(ctx, string(out)+"\n"+ee.Stderr)
+	} else {
+		jobs.Log(ctx, string(out))
+	}
+	if err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 	return nil
@@ -801,6 +899,20 @@ func (s *System) Active(ctx context.Context, label string) bool {
 	return err == nil
 }
 
+// Logs returns the last lines the namespace's service wrote (its own user journal, read as that user), or "" on any doubt. It is
+// meant for the caller of a job that failed to start the service: the app's output, not the platform's.
+func (s *System) Logs(ctx context.Context, label string) string {
+	if okLabel(label) != nil {
+		return ""
+	}
+	a, found, err := s.lookup(label)
+	if err != nil || !found {
+		return ""
+	}
+	out, _ := s.asUser(ctx, a, nil, "journalctl", "--user", "--unit", "union-"+label+".service", "--lines", "60", "--no-pager", "--output", "cat")
+	return string(out)
+}
+
 // Stop stops the service and removes its enablement, so a deployment that never became healthy does not return at boot.
 func (s *System) Stop(ctx context.Context, label string) error {
 	if err := okLabel(label); err != nil {
@@ -873,7 +985,8 @@ server {
 		proxy_http_version 1.1;
 		proxy_set_header Host $host;
 		proxy_set_header X-Forwarded-Proto https;
-		proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+		proxy_set_header X-Forwarded-For $union_client_ip;
+		proxy_set_header X-Real-IP $union_client_ip;
 		proxy_read_timeout 60s;
 	}
 }

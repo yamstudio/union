@@ -150,6 +150,9 @@ check "S1: a child process mapped to a sub-uid (not the user) is refused" "! psq
 
 check "an app role cannot list databases or roles" "! asuser s1app psql -h /var/run/postgresql -U s1app -d s1app -Atc 'select datname from pg_database'"
 check "an app role cannot list other roles" "! asuser s1app psql -h /var/run/postgresql -U s1app -d s1app -Atc 'select rolname from pg_roles'"
+for v in pg_user pg_group pg_stat_database pg_stat_activity; do
+  check "an app role cannot read $v (it would name other apps)" "! asuser s1app psql -h /var/run/postgresql -U s1app -d s1app -Atc 'select * from $v'"
+done
 check "an app role cannot connect to the maintenance database" "! asuser s1app psql -h /var/run/postgresql -U s1app -d postgres -Atc 'select 1'"
 check "an app role cannot connect to another app's database" "! asuser s1other psql -h /var/run/postgresql -U s1other -d s1app -Atc 'select 1'"
 # Edge (D15): origin key and CSR, certificate and client CA from the owner, nginx requiring the per-zone client certificate.
@@ -188,7 +191,7 @@ curl_edge() { # curl_edge <host> <client> <extra curl args>: through the real ed
 check "the platform health answers 200 with the per-zone client certificate" "[[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
 check "no client certificate: the connection is closed" "! curl_edge union.example.com '' -o /dev/null"
 check "a client certificate from another CA is refused (never 200)" "[[ \"\$(curl_edge union.example.com wrongclient -o /dev/null -w %{http_code} || true)\" != 200 ]]"
-check "an unknown host with a valid client certificate: closed" "! curl_edge tasks.example.com client -o /dev/null"
+check "an unknown host with a valid client certificate: closed" "! curl_edge other.example.com client -o /dev/null"
 check "from another network, the edge answers with the client certificate" "sh 'ip netns exec peer curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:10.99.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -o /dev/null -w %{http_code} https://union.example.com/healthz' | grep -q 200"
 check "port 80 stays closed with nginx running" "! reach 80"
 check "nginx workers run as the unprivileged edge user" "sh 'ps -o user= -C nginx | sort -u | grep -qx union-edge'"
@@ -236,7 +239,7 @@ sh 'mkdir -p /var/lib/e2e; systemd-run -q --unit=e2estub /ops/bin/e2estub -blobd
 for i in {1..30}; do if sh 'test -e /var/lib/e2e/tok/ready'; then break; fi; sleep 1; done
 sh 'cp /ops/e2e-api.sh /tmp/e2e-api.sh; chmod 755 /tmp/e2e-api.sh'
 depenv=(-e UNION_DEPLOY_TENANT=$tenant -e UNION_DEPLOY_AUDIENCE_URI=api://unicorn -e UNION_DEPLOY_AUDIENCE_ID=$audid
-        -e UNION_IMAGES_URL=https://127.0.0.1:8481/images -e UNION_LOGIN_URL=https://127.0.0.1:8481 -e UNION_IDENTITY_ENDPOINT=http://127.0.0.1:8482/imds
+        -e UNION_IMAGES_URL=https://127.0.0.1:8481/images -e UNION_BACKUPS_URL=https://127.0.0.1:8481/backups -e UNION_LOGIN_URL=https://127.0.0.1:8481 -e UNION_IDENTITY_ENDPOINT=http://127.0.0.1:8482/imds
         -e UNION_DEPLOY_BIN_DIR=/ops/bin -e UNION_DEPLOY_SHA256_API=$binsha[union-deploy-api] -e UNION_DEPLOY_SHA256_HELPER=$binsha[union-deploy-helper]
         -e UNION_DEPLOY_SHA256_HEALTHD=$binsha[union-healthd] -e UNION_PATCH=dry-run)
 bundle_dep() { podman exec $depenv $name bash /ops/bundle.sh "$@" }
@@ -245,7 +248,7 @@ check "a plain http images URL is refused" "! podman exec $depenv -e UNION_IMAGE
 bundle_dep > $tmp/dep1.txt 2>&1 && rc=0 || rc=$?
 if (( rc )); then tail -15 $tmp/dep1.txt >&2; fi
 check "converge with the deploy service installs and starts it" "[[ $rc == 0 ]] && grep -q 'union-deploy-api started' $tmp/dep1.txt && grep -q 'union-deploy-helper started' $tmp/dep1.txt && ! grep -q FAIL $tmp/dep1.txt"
-sh 'for u in union-deploy-helper union-deploy-api; do mkdir -p /etc/systemd/system/$u.service.d; printf "[Service]\nEnvironment=SSL_CERT_FILE=/var/lib/e2e/stub.pem\n" > /etc/systemd/system/$u.service.d/test.conf; done
+sh 'for u in union-deploy-helper union-deploy-api union-backup; do mkdir -p /etc/systemd/system/$u.service.d; printf "[Service]\nEnvironment=SSL_CERT_FILE=/var/lib/e2e/stub.pem\n" > /etc/systemd/system/$u.service.d/test.conf; done
     printf "ExecStart=\nExecStart=/opt/union/bin/union-deploy-helper -storage-driver vfs -subid-base 40000 -subid-size 2000 -probe-timeout 20s\n" >> /etc/systemd/system/union-deploy-helper.service.d/test.conf
     systemctl daemon-reload; systemctl restart union-deploy-helper union-deploy-api; sleep 2' > /dev/null
 check "the deploy parser does not run as root and the helper does" "[[ \"\$(sh 'ps -o user:32= -C union-deploy-api')\" == union-deploy ]] && [[ \"\$(sh 'ps -o user:32= -C union-deploy-helper')\" == root ]]"
@@ -294,6 +297,18 @@ check "the app runs as the namespace uid" "[[ \"\$(sh 'curl -s --unix-socket /ru
 check "the migration ran as the namespace user, authenticated to Postgres, and wrote into the data directory" "[[ \"\$(sh 'stat -c %u /srv/apps/e2eapp/migrated-v1')\" == 20000 ]]"
 check "the app role owns its database and PUBLIC cannot connect" "sh \"runuser -u postgres -- psql -Atc \\\"select pg_get_userbyid(datdba) from pg_database where datname='e2eapp'\\\" | grep -qx e2eapp && ! runuser -u postgres -- psql -Atc \\\"select 1 from pg_database where datname='e2eapp' and has_database_privilege('public', oid, 'CONNECT')\\\" | grep -q 1\""
 check "a pre-migration dump exists, root-only" "[[ \"\$(sh 'ls /var/lib/union/dumps/e2eapp | wc -l; stat -c %a /var/lib/union/dumps/e2eapp/*')\" == $'1\n600' ]]"
+# Offsite backup and restore (the stub storage keeps what the helper PUTs): the dump is made by the superuser and the restore runs as the app's own role
+# into the same database in one transaction.
+check "converge wrote the backup timer, and only because a backups container was configured" "sh 'systemctl is-enabled union-backup.timer'"
+sh 'runuser -u e2eapp -- psql -q -h /var/run/postgresql -d e2eapp -c "create table keepme(x int); insert into keepme values (42)"' > /dev/null
+sh 'systemctl start union-backup.service' > /dev/null && rc=0 || rc=$?
+bk=$(sh 'cd /var/lib/e2e/backups && ls e2eapp/*.dump 2>/dev/null | tail -1')
+check "the backup service uploaded a dump under the label, with its sha256 recorded" "[[ $rc == 0 && -n '$bk' && \"\$(sh 'wc -c < /var/lib/e2e/backups/$bk')\" -gt 100 && \"\$(sh 'cat /var/lib/e2e/backups/$bk.sha256 | wc -c')\" == 64 ]]"
+check "a second upload of the same name is refused (create only)" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} -X PUT -H \"Authorization: Bearer stub-storage-token\" -H \"If-None-Match: *\" --cacert /var/lib/e2e/stub.pem --data x https://127.0.0.1:8481/backups/$bk')\" == 409 ]]"
+sh 'runuser -u e2eapp -- psql -q -h /var/run/postgresql -d e2eapp -c "drop table keepme"' > /dev/null
+check "the restore brings the table back" "sh 'SSL_CERT_FILE=/var/lib/e2e/stub.pem /opt/union/bin/union-deploy-helper restore e2eapp $bk' && [[ \"\$(sh 'runuser -u e2eapp -- psql -At -h /var/run/postgresql -d e2eapp -c \"select x from keepme\"')\" == 42 ]]"
+check "a restore of another label's backup name is refused" "! sh 'SSL_CERT_FILE=/var/lib/e2e/stub.pem /opt/union/bin/union-deploy-helper restore e2eapp other/20240102T030405.000000006Z.dump'"
+check "the token without idtyp is accepted (idtyp is an optional claim)" "[[ \"\$(api call no_idtyp GET /v1/status)\" == 200\ * ]]"
 check "the environment file is root:e2eapp 0640" "[[ \"\$(sh 'stat -c %U:%G:%a /etc/union/apps/e2eapp.env')\" == root:e2eapp:640 ]]"
 check "the container is read-only, capability-free and memory-limited" "[[ \"\$(asuser e2eapp podman inspect --format '{{.HostConfig.ReadonlyRootfs}} {{.EffectiveCaps}} {{.HostConfig.Memory}} {{.HostConfig.SecurityOpt}}' union-e2eapp)\" == 'true [] 67108864 [no-new-privileges]' ]]"
 check "the edge serves the app to the per-zone client certificate, with the host and scheme set by the edge" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == 'v1 host=e2eapp.example.com proto=https' ]]"
@@ -336,11 +351,14 @@ check "the running version is untouched by a failed migration" "[[ \"\$(sh 'curl
 check "the app's environment was not replaced by a failed migration" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-2 ]]"
 
 # Rollback: the previous good image (v1), as it was deployed.
-r=$(api rollback a $id2) || true
+r=$(api rollback a) || true
 print -- "rollback: $r"
 check "rollback is healthy and serves the previous image" "[[ '$r' == healthy* ]] && [[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v1* ]]"
 check "rollback restored the previous environment" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-1 ]]"
-check "a rollback for a job of another namespace is a 404" "[[ \"\$(api call b POST /v1/deployments/$id2/rollback)\" == '404 ' ]]"
+check "status names the running version by the archive hash (v1 after the rollback), previous is v2" "[[ \"\$(api call a GET /v1/status)\" == *'\"current\":{\"sha256\":\"$sha[v1]\"}'* && \"\$(api call a GET /v1/status)\" == *'\"previous\":{\"sha256\":\"$sha[v2]\"}'* ]]"
+check "another namespace's status shows none of it" "[[ \"\$(api call b GET /v1/status)\" != *$sha[v1]* ]]"
+check "there is no rollback route that takes a job id" "[[ \"\$(api call a POST /v1/deployments/$id2/rollback)\" == '404 ' ]]"
+check "the job log is plain text for the owner and a 404 for another namespace" "[[ \"\$(api call a GET /v1/deployments/$id2/log)\" == 200\ * && \"\$(api call b GET /v1/deployments/$id2/log)\" == '404 ' ]]"
 check "the image store holds only the current and the previous image (old ones are pruned)" "[[ \"\$(asuser e2eapp podman images -q --no-trunc | sort -u | wc -l)\" -le 2 ]]"
 
 # A first deployment that never becomes healthy must not keep running or be exposed.
@@ -372,7 +390,7 @@ check "the edge serves it again" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tm
 check "the data directory kept its content and its owner" "[[ \"\$(sh 'stat -c %u /srv/apps/e2eapp/migrated-v1')\" == 20000 ]]"
 check "the app role in Postgres is still the app's own" "sh \"runuser -u postgres -- psql -Atc \\\"select pg_get_userbyid(datdba) from pg_database where datname='e2eapp'\\\" | grep -qx e2eapp\""
 check "the socket directory is root-managed again (tmpfiles entry back)" "[[ \"\$(sh 'stat -c %U:%G:%a /run/apps/e2eapp; cat /etc/tmpfiles.d/union-e2eapp.conf | tail -1')\" == *'e2eapp:union-edge:2750'* ]]"
-r=$(api rollback a $id2) || true
+r=$(api rollback a) || true
 print -- "rollback after the rebuild: $r"
 check "the previous image was brought back too: a rollback works after a rebuild" "[[ '$r' == healthy* ]] && [[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
 

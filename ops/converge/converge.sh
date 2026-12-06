@@ -44,6 +44,7 @@ if [[ -n $blob_url ]]; then
     || die "UNION_EDGE_BLOB_URL must be an https URL"
 fi
 dep_tenant=${UNION_DEPLOY_TENANT:-}; dep_aud_uri=${UNION_DEPLOY_AUDIENCE_URI:-}; dep_aud_id=${UNION_DEPLOY_AUDIENCE_ID:-}; images_url=${UNION_IMAGES_URL:-}
+backups_url=${UNION_BACKUPS_URL:-}
 login_url=${UNION_LOGIN_URL:-}; imds_ep=${UNION_IDENTITY_ENDPOINT:-}; bin_dir=${UNION_DEPLOY_BIN_DIR:-}
 deploy_enabled=0
 if [[ -n $dep_tenant$dep_aud_uri$dep_aud_id$images_url ]]; then
@@ -51,6 +52,7 @@ if [[ -n $dep_tenant$dep_aud_uri$dep_aud_id$images_url ]]; then
   [[ $dep_tenant =~ $guid && $dep_aud_id =~ $guid ]]                       || die "UNION_DEPLOY_TENANT and UNION_DEPLOY_AUDIENCE_ID must be GUIDs"
   [[ $dep_aud_uri =~ ^api://[A-Za-z0-9._-]{1,128}$ ]]                       || die "UNION_DEPLOY_AUDIENCE_URI must be api://<name>"
   [[ $images_url =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-])?$ ]] || die "UNION_IMAGES_URL must be an https URL without a trailing slash"
+  [[ -z $backups_url || $backups_url =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-])?$ ]] || die "UNION_BACKUPS_URL must be an https URL without a trailing slash"
   [[ -z $login_url || $login_url =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?$ ]] || die "UNION_LOGIN_URL must be an https origin"
   [[ -z $imds_ep || $imds_ep =~ ^http://(169\.254\.169\.254|127\.0\.0\.1:[0-9]{1,5})(/[a-z0-9/_-]*)?$ ]] || die "UNION_IDENTITY_ENDPOINT must be loopback or link-local"
   [[ -z $bin_dir || $bin_dir =~ ^/[A-Za-z0-9._/-]+$ ]]                      || die "UNION_DEPLOY_BIN_DIR must be an absolute path"
@@ -169,6 +171,14 @@ http {
 	add_header X-Content-Type-Options nosniff always;
 	add_header Strict-Transport-Security "max-age=31536000" always;
 
+	# The client address an app may trust. Every request arrives through the proxying CDN (the client certificate is required), which
+	# appends the address it saw to X-Forwarded-For; whatever the client sent comes before that, so only the LAST entry is trustworthy.
+	# Apps get it as X-Real-IP and as the whole of X-Forwarded-For (a client-supplied chain is never passed on).
+	map \$http_x_forwarded_for \$union_client_ip {
+		default \$remote_addr;
+		"~(?<last>[0-9a-fA-F.:]+)\s*\$" \$last;
+	}
+
 	# Unknown host: close the connection.
 	server {
 		listen 443 ssl default_server;
@@ -283,12 +293,17 @@ HBA
   for _ in $(seq 1 30); do runuser -u postgres -- psql -qAtc 'select 1' >/dev/null 2>&1 && break; sleep 1; done
   # Catalog ACLs are per database (each carries its own pg_class rows), and new databases copy template1, so close template1 and
   # postgres. A grant to PUBLIC shows in the ACL as "=r/owner".
+  # Besides the two catalogs, the views that show the same names: users and groups (pg_user, pg_group) and the statistics views that
+  # carry every database's and every session's name (pg_stat_database, pg_stat_activity).
+  name_views=(pg_database pg_roles pg_user pg_group pg_stat_database pg_stat_database_conflicts pg_stat_activity)
+  regclasses=$(printf "'pg_catalog.%s'::regclass," "${name_views[@]}"); regclasses=${regclasses%,}
   for db in template1 postgres; do
-    public_grants=$(runuser -u postgres -- psql -d "$db" -qAtc "select count(*) from pg_class where oid in ('pg_catalog.pg_database'::regclass, 'pg_catalog.pg_roles'::regclass) and relacl::text ~ '(^[{]|,)=r/'")
+    public_grants=$(runuser -u postgres -- psql -d "$db" -qAtc "select count(*) from pg_class where oid in ($regclasses) and relacl::text ~ '(^[{]|,)=r/'")
     if [[ $public_grants != 0 ]]; then
-      runuser -u postgres -- psql -d "$db" -q -v ON_ERROR_STOP=1 \
-        -c 'REVOKE SELECT ON pg_catalog.pg_database FROM PUBLIC' -c 'REVOKE SELECT ON pg_catalog.pg_roles FROM PUBLIC'
-      changed "postgres: $db: catalogs listing roles and databases closed to apps"
+      args=()
+      for v in "${name_views[@]}"; do args+=(-c "REVOKE SELECT ON pg_catalog.$v FROM PUBLIC"); done
+      runuser -u postgres -- psql -d "$db" -q -v ON_ERROR_STOP=1 "${args[@]}"
+      changed "postgres: $db: catalogs and views listing roles and databases closed to apps"
     fi
   done
   closed=$(runuser -u postgres -- psql -qAtc "select count(*) from pg_database where datname in ('postgres','template1') and has_database_privilege('public', oid, 'CONNECT')")
@@ -457,6 +472,7 @@ tenant=$dep_tenant
 audience-uri=$dep_aud_uri
 audience-id=$dep_aud_id
 images-url=$images_url
+${backups_url:+backups-url=$backups_url}
 domain=$domain
 ${login_url:+login-url=$login_url}
 ${imds_ep:+identity-endpoint=$imds_ep}
@@ -555,7 +571,41 @@ AccuracySec=5s
 [Install]
 WantedBy=timers.target
 UNIT
+    # Offsite backup: a daily timer runs the helper's `backup` mode, only when a backups container is configured. The unit is root (it
+    # dumps every database as that database's own role and reads the host identity token) but cannot write outside its scratch space.
+    if [[ -n $backups_url ]]; then
+      write_file /etc/systemd/system/union-backup.service 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+Description=union offsite database backup
+After=network-online.target postgresql.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/opt/union/bin/union-deploy-helper backup
+ProtectSystem=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+TimeoutStartSec=6h
+UNIT
+      write_file /etc/systemd/system/union-backup.timer 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+Description=union offsite database backup, daily
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=20min
+Persistent=yes
+[Install]
+WantedBy=timers.target
+UNIT
+    fi
     if ((wrote)); then systemctl daemon-reload; fi
+    if [[ -n $backups_url ]]; then
+      systemctl enable union-backup.timer >/dev/null 2>&1
+      systemctl is-active --quiet union-backup.timer || { systemctl start union-backup.timer; changed "union-backup.timer started"; }
+    fi
     systemctl enable union-deploy-helper.service union-deploy-api.service union-healthd.timer >/dev/null 2>&1
     for u in union-deploy-helper union-deploy-api; do
       if ! systemctl is-active --quiet "$u"; then systemctl start "$u"; changed "$u started"

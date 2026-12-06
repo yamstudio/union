@@ -162,3 +162,56 @@ func TestTheSocketIsNotWorldAccessible(t *testing.T) {
 		t.Fatalf("mode %v %v", fi.Mode(), err)
 	}
 }
+
+type statusRunner struct {
+	fakeRunner
+	st  jobs.Status
+	err error
+}
+
+func (s *statusRunner) Status(_ context.Context, n string) (jobs.Status, error) {
+	if n != ns {
+		return jobs.Status{}, nil
+	}
+	return s.st, s.err
+}
+
+func TestStatusRoundTripAndRefusals(t *testing.T) {
+	r := &statusRunner{st: jobs.Status{Current: &jobs.Version{SHA256: strings.Repeat("a", 64)}, Running: true}}
+	p := start(t, r, uint32(os.Getuid()), nil)
+	got, err := (&Client{Path: p}).Status(context.Background(), ns)
+	if err != nil || got.Current == nil || got.Current.SHA256 != strings.Repeat("a", 64) || !got.Running {
+		t.Fatalf("%+v %v", got, err)
+	}
+	r.err = errors.New("secret detail")
+	if _, err := (&Client{Path: p}).Status(context.Background(), ns); !errors.Is(err, ErrFailed) || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("%v", err)
+	}
+	// A runner that cannot answer a status question refuses it rather than running it as a job.
+	plain := &fakeRunner{fn: func(jobs.Job, func(jobs.State, string)) error { return nil }}
+	p = start(t, plain, uint32(os.Getuid()), nil)
+	if _, err := (&Client{Path: p}).Status(context.Background(), ns); err == nil || plain.calls.Load() != 0 {
+		t.Fatalf("status ran as a job: %v", err)
+	}
+}
+
+func TestJobOutputIsRelayedAndCleaned(t *testing.T) {
+	var got []string
+	// The helper side logs through its context; the client side hands it to the caller's sink, cleaned again.
+	rr := &logRunner{text: "line one\x1b[0m\nline two"}
+	p := start(t, rr, uint32(os.Getuid()), nil)
+	ctx := jobs.WithLog(context.Background(), func(s string) { got = append(got, s) })
+	if err := (&Client{Path: p}).Run(ctx, job(), func(jobs.State, string) {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "line one?[0m\nline two" {
+		t.Fatalf("%q", got)
+	}
+}
+
+type logRunner struct{ text string }
+
+func (l *logRunner) Run(ctx context.Context, j jobs.Job, p func(jobs.State, string)) error {
+	jobs.Log(ctx, l.text)
+	return nil
+}

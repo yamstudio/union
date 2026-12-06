@@ -36,6 +36,8 @@ func TestParseRefusesWeakeningValues(t *testing.T) {
 		"public listen":     func(m map[string]string) { m["listen"] = "0.0.0.0:8480" },
 		"external imds":     func(m map[string]string) { m["identity-endpoint"] = "http://evil.example/token" },
 		"unknown key":       func(m map[string]string) { m["skip-checks"] = "1" },
+		"http backups":      func(m map[string]string) { m["backups-url"] = "http://store.example.net/backups" },
+		"backups slash":     func(m map[string]string) { m["backups-url"] = "https://store.example.net/backups/" },
 	} {
 		m := good()
 		mut(m)
@@ -74,5 +76,17 @@ func TestLoadRejectsMalformedAndDuplicate(t *testing.T) {
 	ok := "# c\ntenant=00000000-0000-0000-0000-000000000000\naudience-uri=api://x\naudience-id=00000000-0000-0000-0000-0000000000aa\nimages-url=https://s.example.net/i\ndomain=example.com\nidentity-endpoint=http://127.0.0.1:8481/imds\n"
 	if _, err := Load(write(ok)); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestBackupsURLIsOptional(t *testing.T) {
+	c, err := Parse(good())
+	if err != nil || c.BackupsURL != "" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	m := good()
+	m["backups-url"] = "https://store.example.net/backups"
+	if c, err = Parse(m); err != nil || c.BackupsURL != "https://store.example.net/backups" {
+		t.Fatalf("%+v %v", c, err)
 	}
 }

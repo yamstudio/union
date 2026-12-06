@@ -163,3 +163,31 @@ func TestFailureBurst(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaHoldsAtTheCapAndReleasesWithHysteresis(t *testing.T) {
+	var size int64
+	var holds []bool
+	c := Quota("db", func(context.Context) (int64, error) { return size, nil }, 100, 0.9, func(_ context.Context, h bool) error { holds = append(holds, h); return nil })
+	for _, tc := range []struct {
+		size  int64
+		ok    bool
+		holds string
+	}{{50, true, "[false]"}, {95, true, "[false]"}, {100, false, "[false true]"}, {150, false, "[false true true]"}, {95, true, "[false true true]"}, {89, true, "[false true true false]"}} {
+		size = tc.size
+		r := c(context.Background())
+		if r.OK != tc.ok || r.Fatal || fmt.Sprint(holds) != tc.holds {
+			t.Fatalf("size %d: %+v holds %v", tc.size, r, holds)
+		}
+	}
+}
+
+func TestQuotaReportsAFailedHoldAndAFailedMeasure(t *testing.T) {
+	c := Quota("db", func(context.Context) (int64, error) { return 200, nil }, 100, 0.9, func(context.Context, bool) error { return errors.New("no") })
+	if r := c(context.Background()); r.OK || r.Fatal {
+		t.Fatalf("%+v", r)
+	}
+	c = Quota("db", func(context.Context) (int64, error) { return 0, errors.New("no") }, 100, 0.9, nil)
+	if r := c(context.Background()); r.OK || r.Fatal {
+		t.Fatalf("%+v", r)
+	}
+}

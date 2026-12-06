@@ -84,6 +84,16 @@ func TestAccepts(t *testing.T) {
 	}
 }
 
+// idtyp is an optional claim: an app token that lacks it is accepted because the role itself is only ever issued to app identities.
+func TestAcceptsWithoutIdtyp(t *testing.T) {
+	v, k := setup(t)
+	c := good()
+	delete(c, "idtyp")
+	if got, err := v.Validate(mint(t, jwt.SigningMethodRS256, k, "k1", c)); err != nil || got.OID != oid {
+		t.Fatalf("%v %v", got, err)
+	}
+}
+
 func TestRefuses(t *testing.T) {
 	v, k := setup(t)
 	other := newKey(t)
@@ -115,7 +125,8 @@ func TestRefuses(t *testing.T) {
 		"issued in the future":    with(func(c jwt.MapClaims) { c["iat"] = now.Add(time.Hour).Unix() }),
 		"user token (scp)":        with(func(c jwt.MapClaims) { c["scp"] = "access_as_user" }),
 		"user token (idtyp user)": with(func(c jwt.MapClaims) { c["idtyp"] = "user" }),
-		"no idtyp":                with(func(c jwt.MapClaims) { delete(c, "idtyp") }),
+		"idtyp service":           with(func(c jwt.MapClaims) { c["idtyp"] = "service" }),
+		"no idtyp but a scope":    with(func(c jwt.MapClaims) { delete(c, "idtyp"); c["scp"] = "access_as_user" }),
 		"oid not a guid":          with(func(c jwt.MapClaims) { c["oid"] = "../../etc" }),
 		"oid uppercase":           with(func(c jwt.MapClaims) { c["oid"] = strings.ToUpper(oid) }),
 		"oid with path":           with(func(c jwt.MapClaims) { c["oid"] = oid + "/x" }),

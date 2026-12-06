@@ -24,13 +24,13 @@ func open(t *testing.T) *Table {
 
 func TestBindTrustOnFirstUse(t *testing.T) {
 	tb := open(t)
-	if err := tb.Bind(a, "tasks"); err != nil {
+	if err := tb.Bind(a, "web-a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tb.Bind(a, "tasks"); err != nil {
+	if err := tb.Bind(a, "web-a"); err != nil {
 		t.Fatal("same pair must succeed again")
 	}
-	if err := tb.Bind(b, "tasks"); !errors.Is(err, ErrTaken) {
+	if err := tb.Bind(b, "web-a"); !errors.Is(err, ErrTaken) {
 		t.Fatalf("another namespace took the label: %v", err)
 	}
 	if err := tb.Bind(a, "other"); !errors.Is(err, ErrChanged) {
@@ -49,7 +49,7 @@ func TestNamesNeverReachThePath(t *testing.T) {
 		}
 	}
 	for _, o := range []string{"../../etc/passwd", "x", "", a + "/x", "12345678-1234-1234-1234-1234567890AB"} {
-		if err := tb.Bind(o, "tasks"); !errors.Is(err, ErrName) {
+		if err := tb.Bind(o, "web-a"); !errors.Is(err, ErrName) {
 			t.Errorf("oid %q: %v", o, err)
 		}
 		if _, _, err := tb.Load(o); !errors.Is(err, ErrName) {
@@ -70,7 +70,7 @@ func TestRacingFirstClaimsHaveOneWinner(t *testing.T) {
 			if i%2 == 1 {
 				oid = b
 			}
-			res[i] = tb.Bind(oid, "tasks")
+			res[i] = tb.Bind(oid, "web-a")
 		}()
 	}
 	wg.Wait()
@@ -90,7 +90,7 @@ func TestRacingFirstClaimsHaveOneWinner(t *testing.T) {
 
 func TestRecordRoundTripAndModes(t *testing.T) {
 	tb := open(t)
-	r := Record{Label: "tasks", Current: "sha256:x", Previous: "sha256:y", Env: map[string]string{"APP_A": "1"}}
+	r := Record{Label: "web-a", Current: "sha256:x", Previous: "sha256:y", Env: map[string]string{"APP_A": "1"}}
 	if err := tb.Save(a, r); err != nil {
 		t.Fatal(err)
 	}
