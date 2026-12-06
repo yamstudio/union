@@ -57,7 +57,7 @@ check "first run installed packages, firewall, postgres config, update policy" \
   "grep -q 'changed: packages' $tmp/run1.txt && grep -q 'nftables table union loaded' $tmp/run1.txt && grep -q 'union.conf' $tmp/run1.txt && grep -q 52union-unattended $tmp/run1.txt"
 check "second run changes nothing" "bundle > $tmp/run2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/run2.txt"
 check "verify passes" "bundle verify > $tmp/verify.txt 2>&1 && ! grep -q FAIL $tmp/verify.txt && grep -q 'only 443 is open' $tmp/verify.txt"
-check "print-edge-config prints a catch-all that aborts unknown hosts" "bundle print-edge-config | grep -q abort"
+check "print-edge-config prints the edge: closes unknown hosts, requires the client certificate" "bundle print-edge-config | grep -q 'return 444' && bundle print-edge-config | grep -q ssl_verify_client"
 
 # Refusals.
 check "a bad domain is refused" "! podman exec -e UNION_EDGE_LABEL_DOMAIN='a/b' $name bash /ops/bundle.sh > $tmp/r1.txt 2>&1 && grep -q UNION_EDGE_LABEL_DOMAIN $tmp/r1.txt"
@@ -118,7 +118,72 @@ check "an app role cannot list databases or roles" "! asuser s1app psql -h /var/
 check "an app role cannot list other roles" "! asuser s1app psql -h /var/run/postgresql -U s1app -d s1app -Atc 'select rolname from pg_roles'"
 check "an app role cannot connect to the maintenance database" "! asuser s1app psql -h /var/run/postgresql -U s1app -d postgres -Atc 'select 1'"
 check "an app role cannot connect to another app's database" "! asuser s1other psql -h /var/run/postgresql -U s1other -d s1app -Atc 'select 1'"
-sh "systemctl stop l80 l443 l8080 l5432 lmeta lwire ldns" > /dev/null
+# Edge (D15): origin key and CSR, certificate and client CA from the owner, nginx requiring the per-zone client certificate.
+# Throwaway CAs stand in for the CDN's origin CA and for the owner's per-zone client CA.
+sh 'systemctl stop l80 l443 l8080 l5432 lmeta lwire ldns' > /dev/null
+check "no origin certificate yet: key and CSR exist, nginx stays stopped" "sh 'test -s /etc/union/tls/origin.key && test -s /etc/union/tls/origin.csr && ! systemctl is-active --quiet nginx && ! ss -ltn | grep -q :443'"
+check "the origin key is private to root" "[[ \"\$(sh 'stat -c %a /etc/union/tls/origin.key')\" == 600 ]]"
+sh 'mkdir -p /tmp/pki && cd /tmp/pki
+    mkca() { openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout $1.key -out $1.pem -subj /CN=$1 -days 30 2>/dev/null; }
+    mkca oca; mkca cca; mkca wca
+    mkclient() { openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout $1.key -out $1.csr -subj /CN=$1 2>/dev/null
+                 openssl x509 -req -in $1.csr -CA $2.pem -CAkey $2.key -CAcreateserial -days 30 -out $1.pem 2>/dev/null; }
+    mkclient client cca; mkclient wrongclient wca
+    sign() { # sign <csr> <san> <days> <out>
+      openssl x509 -req -in $1 -CA oca.pem -CAkey oca.key -CAcreateserial -days $3 -extfile <(printf "subjectAltName=$2") -out $4 2>/dev/null; }
+    sign /etc/union/tls/origin.csr "DNS:*.example.com,DNS:example.com" 30 origin.pem
+    sign /etc/union/tls/origin.csr "DNS:*.other.example" 30 origin-wrongname.pem
+    sign /etc/union/tls/origin.csr "DNS:*.example.com" 1 origin-short.pem
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout other.key -out other.csr -subj /CN=x 2>/dev/null
+    sign other.csr "DNS:*.example.com" 30 origin-wrongkey.pem
+    echo not a certificate > garbage.pem' > /dev/null
+edge() { podman exec -e UNION_PATCH=dry-run -e UNION_ORIGIN_CERT_FILE=/tmp/pki/${1} -e UNION_CLIENT_CA_FILE=/tmp/pki/cca.pem $name bash /ops/bundle.sh }
+for pair in wrongname:"does not cover" short:"expires within 7 days" wrongkey:"does not match this host" ; do
+  check "a ${pair%%:*} origin certificate is refused" "! edge origin-${pair%%:*}.pem > $tmp/e.txt 2>&1 && grep -q '${pair#*:}' $tmp/e.txt"
+done
+check "a non-certificate is refused" "! edge garbage.pem > $tmp/e.txt 2>&1 && grep -q 'not a certificate' $tmp/e.txt"
+check "refusals installed nothing" "! sh 'test -e /etc/union/tls/origin.crt'"
+edge origin.pem > $tmp/edge1.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -8 $tmp/edge1.txt >&2; fi
+check "a valid certificate and client CA install and start nginx" "[[ $rc == 0 ]] && grep -q 'nginx started' $tmp/edge1.txt && grep -q 'origin certificate has' $tmp/edge1.txt"
+check "no private key in any output" "! grep -rq 'PRIVATE KEY' $tmp/edge1.txt $tmp/run1.txt"
+curl_edge() { # curl_edge <host> <client> <extra curl args>: through the real edge, trusting only the stand-in origin CA
+  local host=$1 client=$2; shift 2
+  sh "curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve $host:443:127.0.0.1 ${client:+--cert /tmp/pki/$client.pem --key /tmp/pki/$client.key} $* https://$host/healthz"
+}
+check "the platform health answers 200 with the per-zone client certificate" "[[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+check "no client certificate: the connection is closed" "! curl_edge deploy.example.com '' -o /dev/null"
+check "a client certificate from another CA is refused (never 200)" "[[ \"\$(curl_edge deploy.example.com wrongclient -o /dev/null -w %{http_code} || true)\" != 200 ]]"
+check "an unknown host with a valid client certificate: closed" "! curl_edge tasks.example.com client -o /dev/null"
+check "from another network, the edge answers with the client certificate" "sh 'ip netns exec peer curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:10.99.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -o /dev/null -w %{http_code} https://deploy.example.com/healthz' | grep -q 200"
+check "port 80 stays closed with nginx running" "! reach 80"
+check "nginx workers run as the unprivileged edge user" "sh 'ps -o user= -C nginx | sort -u | grep -qx union-edge'"
+check "the nginx version is hidden" "! sh 'curl -sSi --max-time 8 --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz' | grep -qiE 'nginx/'"
+check "installing again changes nothing" "edge origin.pem > $tmp/edge2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/edge2.txt"
+check "a refused replacement leaves the edge serving" "! edge origin-wrongname.pem > /dev/null 2>&1 && [[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+
+# Certificate and client CA read from storage with the host identity (stubs stand in for the identity endpoint and the blob service).
+sh 'mkdir -p /tmp/blob/edge && cd /tmp/pki
+    openssl x509 -req -in /etc/union/tls/origin.csr -CA oca.pem -CAkey oca.key -CAcreateserial -days 60 -extfile <(printf "subjectAltName=DNS:*.example.com,DNS:example.com") -out /tmp/blob/edge/origin.pem 2>/dev/null; cp cca.pem /tmp/blob/edge/client-ca.pem
+    cat > /tmp/blobd.sh <<"STUB"
+read -r method path rest; auth=no
+while read -r -t 1 line; do line=${line%$'"'"'\r'"'"'}; [[ -z $line ]] && break; [[ $line == "Authorization: Bearer tok-secret-123" ]] && auth=yes; done
+if [[ $auth == yes && -f /tmp/blob$path ]]; then printf "HTTP/1.0 200 OK\r\n\r\n"; cat /tmp/blob$path; else printf "HTTP/1.0 403 Forbidden\r\n\r\n"; fi
+STUB
+    cat > /tmp/imds.sh <<"STUB"
+while read -r -t 1 line; do [[ ${#line} -le 1 ]] && break; done
+printf "HTTP/1.0 200 OK\r\n\r\n{\"access_token\":\"tok-secret-123\",\"expires_in\":\"3600\"}"
+STUB
+    systemd-run -q --unit=lblobd socat TCP-LISTEN:8090,bind=127.0.0.1,fork,reuseaddr EXEC:"bash /tmp/blobd.sh"
+    systemd-run -q --unit=limds socat TCP-LISTEN:8091,bind=127.0.0.1,fork,reuseaddr EXEC:"bash /tmp/imds.sh"; sleep 1' > /dev/null
+podman exec -e UNION_PATCH=dry-run -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge -e UNION_TEST_ALLOW_HTTP=1 -e UNION_TEST_IMDS_URL=http://127.0.0.1:8091/token $name bash /ops/bundle.sh > $tmp/edge3.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -8 $tmp/edge3.txt >&2; fi
+check "a replacement certificate read from storage is installed and nginx restarted" "[[ $rc == 0 ]] && grep -q 'changed: /etc/union/tls/origin.crt' $tmp/edge3.txt && grep -q 'nginx restarted' $tmp/edge3.txt"
+check "the storage token never reaches an output" "! grep -q tok-secret-123 $tmp/edge3.txt"
+check "the edge still answers after the replacement" "[[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+sh "systemctl stop lblobd limds" > /dev/null
+check "a plain http storage URL is refused" "! podman exec -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge $name bash /ops/bundle.sh > $tmp/e.txt 2>&1 && grep -q 'https' $tmp/e.txt"
+
 bundle > $tmp/run4.txt 2>&1 && rc=0 || rc=$?
 check "a second run after all this still changes nothing" "[[ $rc == 0 ]] && grep -q \"converge: 0 change\" $tmp/run4.txt"
 if (( rc )) || ! grep -q "converge: 0 change" $tmp/run4.txt; then grep -E "changed|FAIL|converge" $tmp/run4.txt >&2; fi
