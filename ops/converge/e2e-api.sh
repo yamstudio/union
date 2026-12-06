@@ -4,12 +4,14 @@
 #   e2e-api.sh deploy <token> <json>                      POST a deployment, wait for it to end, print "<state> <id>"
 #   e2e-api.sh rollback <token> <id>                      POST a rollback of <id>'s namespace, wait, print "<state> <id>"
 set -euo pipefail
-api=http://127.0.0.1:8480
+# Through the real edge: the per-zone client certificate and the public host name, as the CDN would.
+api=https://deploy.example.com
+curl_edge=(--cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key)
 
 call() { # call <token|none> <METHOD> <path> [json]
   local tok=$1 method=$2 path=$3 body=${4:-} code
-  local args=(-sS --max-time 20 -o /tmp/api.body -w '%{http_code}' -X "$method")
-  if [[ $tok != none ]]; then args+=(-H "Authorization: Bearer $(cat "/tmp/tok/$tok")"); fi
+  local args=("${curl_edge[@]}" -sS --max-time 20 -o /tmp/api.body -w '%{http_code}' -X "$method")
+  if [[ $tok != none ]]; then args+=(-H "Authorization: Bearer $(cat "/var/lib/e2e/tok/$tok")"); fi
   if [[ -n $body ]]; then args+=(-H 'Content-Type: application/json' -d "$body"); fi
   code=$(curl "${args[@]}" "$api$path" || true)
   printf '%s %s\n' "$code" "$(cat /tmp/api.body)"

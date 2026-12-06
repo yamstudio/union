@@ -1,0 +1,89 @@
+// Command union-deploy-helper is the privileged half of the deploy service. It listens on a root-owned unix socket and serves only the
+// parser's uid (checked from the kernel), then runs validated jobs through the host layer: fixed commands, never a shell.
+package main
+
+import (
+	"context"
+	"flag"
+	"log/slog"
+	"os"
+	"os/signal"
+	"os/user"
+	"strconv"
+	"syscall"
+	"time"
+
+	"union.invalid/deploy/internal/blob"
+	"union.invalid/deploy/internal/config"
+	"union.invalid/deploy/internal/descriptor"
+	"union.invalid/deploy/internal/helper"
+	"union.invalid/deploy/internal/host"
+	"union.invalid/deploy/internal/identity"
+	"union.invalid/deploy/internal/ipc"
+	"union.invalid/deploy/internal/state"
+)
+
+func main() {
+	confPath := flag.String("config", "/etc/union/deploy.conf", "configuration file")
+	sock := flag.String("socket", "/run/union/helper.sock", "socket to listen on")
+	stateDir := flag.String("state", "/var/lib/union/state", "state directory (label table and last-good records)")
+	work := flag.String("work", "/var/lib/union/work", "download directory")
+	peer := flag.String("peer", "union-deploy", "the one user allowed to connect")
+	group := flag.String("group", "union-deploy", "group that owns the socket")
+	subBase := flag.Uint("subid-base", 1_000_000, "first sub-uid and sub-gid handed to namespaces")
+	subSize := flag.Uint("subid-size", 65536, "sub-ids per namespace")
+	driver := flag.String("storage-driver", "", "container storage driver (empty: the distro default; vfs where overlay is unavailable)")
+	probe := flag.Duration("probe-timeout", 60*time.Second, "how long a new version has to answer its health path")
+	maxMem := flag.Int("max-memory-mib", 512, "platform cap on an app's memory limit")
+	flag.Parse()
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	die := func(msg string, err error) {
+		log.Error(msg, "err", err.Error())
+		os.Exit(1)
+	}
+	cfg, err := config.Load(*confPath)
+	if err != nil {
+		die("config refused", err)
+	}
+	pu, err := user.Lookup(*peer)
+	if err != nil {
+		die("peer user", err)
+	}
+	puid, _ := strconv.ParseUint(pu.Uid, 10, 32)
+	if puid == 0 {
+		die("peer user", os.ErrInvalid) // root is never the parser
+	}
+	st, err := state.Open(*stateDir)
+	if err != nil {
+		die("state", err)
+	}
+	if err := os.MkdirAll(*work, 0o700); err != nil {
+		die("work dir", err)
+	}
+	hc := host.Defaults(cfg.Domain, host.OSExec{})
+	hc.SubIDBase, hc.SubIDSize, hc.StorageDriver, hc.ProbeTimeout = uint32(*subBase), uint32(*subSize), *driver, *probe
+	sys, err := host.New(hc)
+	if err != nil {
+		die("host layer", err)
+	}
+	id := &identity.Source{Endpoint: cfg.IdentityEndpoint}
+	h := &helper.Helper{
+		Cfg: helper.Config{
+			Blob:    &blob.Client{Base: cfg.ImagesURL, Token: id.Token, MaxBytes: 2 << 30},
+			WorkDir: *work, MaxMemoryMiB: *maxMem, Scan: descriptor.DefaultLimits,
+		},
+		Sys: sys, State: st,
+	}
+	l, err := ipc.Listen(*sock, *group)
+	if err != nil {
+		die("listen", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	go func() { <-ctx.Done(); l.Close() }()
+	log.Info("deploy helper listening", "peer_uid", puid)
+	srv := &ipc.Server{Runner: h, AllowedUID: uint32(puid), Log: log, JobTimeout: 20 * time.Minute}
+	if err := srv.Serve(context.WithoutCancel(ctx), l); err != nil {
+		die("serve", err)
+	}
+}
