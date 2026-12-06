@@ -11,7 +11,7 @@ union: a shared, low-cost, low-maintenance, portable way to host the owner's sma
 - Never create tags or releases, run or approve release or deploy workflows, `terraform apply`, or touch cloud resources unasked. `terraform plan` and read-only `az` and `gh` calls are fine when the owner asks.
 
 ## Status and next steps
-As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of truth): one hardened, auto-updating Debian VM (arm64) on Azure behind a proxying CDN, running each app rootless under its own unix user with a Postgres role and database per app (peer authentication over a unix socket), Entra for every kind of auth, images delivered as blobs, and Terraform plus GitHub CI. Leaving Azure and backup are deferred. Built and tested: converge and its container test, the deploy service (parser, helper, healthd) driven end to end through the real edge, and the Terraform identity and platform layers (validated offline, never applied).
+As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of truth): one hardened, auto-updating Debian VM (arm64) on Azure behind a proxying CDN, running each app rootless under its own unix user with a Postgres role and database per app (peer authentication over a unix socket), Entra for every kind of auth, images delivered as blobs, and Terraform plus GitHub CI. Leaving Azure and backup are deferred. Built and tested: converge and its container test, the deploy service (parser, helper, healthd) driven end to end through the real edge, and the Terraform identity and platform layers (applied by the owner; the host is converged and the edge is live).
 
 **Next** (ask before designing anything with real tradeoffs):
 1. The remaining work in `docs/DESIGN.md` section 15 (W9) and the open spikes in section 16 (S2 to S8, S10).
@@ -28,7 +28,7 @@ As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of 
 - `README.md`: one sentence.
 - `docs/PROBLEM.md`, `docs/OPTIONS.md`: the problem statement and the options survey. `docs/NAMING.md`: union versus Unicorn.
 - `.vscode/union.code-workspace`: the VS Code workspace.
-- `docs/DESIGN.md`: the platform and per-app design (decisions, risks, spikes, remaining work).
+- `docs/DESIGN.md`: the platform and per-app design (decisions, risks, spikes, remaining work). `docs/RUNBOOK.md`: the owner's one-time bring-up steps, in order, with placeholders only.
 - `scripts/check-no-data.zsh` (the data guard), `scripts/setup-hooks.zsh`, `scripts/test.zsh`; `.githooks/pre-commit`; `tests/*.test.zsh`.
 - `.github/workflows/ci.yml` (jobs `guard`, `deploy`, `terraform`), `.github/workflows/release.yml` (on `v*` tags: builds the arm64 binaries and their sha256 values), `.github/dependabot.yml`; `ops/release/build-binaries.sh`.
 - `ops/converge/`: `converge.sh` (bash, runs on the VM), `build-bundle.zsh`, `test-container.zsh` (needs rootless Podman and network, about 8 minutes, not in `scripts/test.zsh`), `e2e-api.sh`, `Containerfile.test`, `Containerfile.child`, `Containerfile.app` (the fake tenant image).
@@ -36,7 +36,7 @@ As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of 
 - `infra/identity/`, `infra/platform/`: Terraform layers (state, plans, tfvars and `backend.hcl` are gitignored; only `*.example` files are tracked).
 
 ## Environments
-- Dev: WSL2, zsh, Podman. No Azure resources exist for this project yet.
+- Dev: WSL2, zsh, Podman. The deployment exists: both Terraform layers are applied, the VM is converged and the edge serves; its real names are only in gitignored files outside the tree.
 
 ## Commands
 - `scripts/setup-hooks.zsh` (once per clone) enables the data guard as a pre-commit hook. `scripts/check-no-data.zsh -a` scans every tracked file. `scripts/test.zsh` runs the shell tests. `ops/converge/test-container.zsh` runs the converge container test (about 8 minutes). `zsh -n <file>` checks syntax.
