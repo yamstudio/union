@@ -83,6 +83,8 @@ check pass "an overlong tag is cut" bash -c "source $script; n=\$(blob_name $oid
 print healthy > $tmp/state; print -rn $sha > $tmp/running
 check pass "a deployment that turns healthy and runs the uploaded archive succeeds" run deploy $tmp/app.tar.gz
 check pass "it uploaded under the identity's own prefix with one PUT" called "PUT https://store.example.com/images/$oid/v-1-2-$sha.tar.gz"
+check pass "the object id is masked" has "::add-mask::$oid"
+check fail "no other output line carries the object id" bash -c 'printf "%s\n" "$1" | grep -v "^::add-mask::" | grep -qF -- "$2"' _ "$out" $oid
 check pass "it asked for the deployment with the blob and the hash" called "POST https://union.example.com/v1/deployments .*\"sha256\":\"$sha\""
 check fail "a healthy deployment prints no log by default (a public CI log stays clean)" has "migrate: ok"
 show=always run deploy $tmp/app.tar.gz
