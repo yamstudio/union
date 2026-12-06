@@ -4,7 +4,10 @@
 # reachable from another network (80 and others are not), per-uid egress denial binds, Postgres has no TCP listener, and spike S1:
 # a rootless child container started with --userns=keep-id authenticates to Postgres by peer uid over the mounted socket, another
 # user and a child without keep-id are refused.
-# Not proven here: the real Azure metadata address, the rootless network helper (S2), real certificates, the deploy service.
+# It also drives a fake namespace through the real deploy API, helper and host layer (deploy/cmd/e2ed; only Entra's key endpoint and
+# the storage service are stubbed): first deploy, a second deploy, a failed health check restoring the previous version, a failed
+# migration, rollback, a label conflict, token forgeries over HTTP, and a failed first deployment that must not keep running.
+# Not proven here: the real Azure metadata address, the rootless network helper (S2), real certificates and CDN.
 #
 # Usage: ops/converge/test-container.zsh [-k]   (needs rootless podman and network; -k keeps the container for inspection)
 emulate -L zsh
@@ -32,11 +35,29 @@ $here/build-bundle.zsh $tmp/bundle.sh
 podman build -q -t $image -f $here/Containerfile.test $here > /dev/null
 podman build -q -t $child -f $here/Containerfile.child $here > /dev/null
 podman save -o $tmp/child.tar $child
+# The deploy harness and the fake app, as static binaries (Go runs in a container: it is not installed on the dev host).
+mkdir -p $tmp/bin $tmp/appctx $tmp/blobs
+podman run --rm -v ${here:h:h}/deploy:/src:ro,Z -v $tmp/bin:/out:Z -e CGO_ENABLED=0 -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod -w /src \
+  docker.io/library/golang:1.25 sh -c 'go build -o /out/e2ed ./cmd/e2ed && go build -o /out/e2eapp ./cmd/e2eapp' > /dev/null
+cp $tmp/bin/e2eapp $tmp/appctx/e2eapp
+cp $here/e2e-api.sh $tmp/e2e-api.sh
+oidA=11111111-1111-4111-8111-111111111111
+oidB=22222222-2222-4222-8222-222222222222
+mkdir -p $tmp/blobs/$oidA $tmp/blobs/$oidB
+typeset -A sha
+for spec in v1:e2eapp v2:e2eapp f1:e2efail; do  # version:label
+  v=${spec%%:*}
+  podman build -q --no-cache -t localhost/e2eapp:$v --build-arg VERSION=$v --build-arg LABEL=${spec#*:} -f $here/Containerfile.app $tmp/appctx > /dev/null
+  podman save --format docker-archive localhost/e2eapp:$v | gzip -n > $tmp/blob-$v.tar.gz
+  sha[$v]=$(sha256sum $tmp/blob-$v.tar.gz | cut -d' ' -f1)
+  for oid in $oidA $oidB; do cp $tmp/blob-$v.tar.gz $tmp/blobs/$oid/app-$v-${sha[$v]}.tar.gz; done
+done
+chmod -R a+rX $tmp/blobs $tmp/bin
 chmod 755 $tmp  # the container's root is this user; the bundle is public anyway
 chmod 644 $tmp/bundle.sh $tmp/child.tar
 
 # SYS_ADMIN inside the rootless user namespace: systemd needs it for unit sandboxes and `ip netns` needs it. A real VM has it.
-podman run -d --name $name --systemd=always --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --security-opt unmask=/proc/sys -v $tmp:/ops:ro $image > /dev/null
+podman run -d --name $name --systemd=always --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --security-opt unmask=/proc/sys --device /dev/net/tun -v $tmp:/ops:ro $image > /dev/null
 integer i
 for i in {1..30}; do
   state=$(podman exec $name systemctl is-system-running 2> /dev/null || true)
@@ -183,6 +204,108 @@ check "the storage token never reaches an output" "! grep -q tok-secret-123 $tmp
 check "the edge still answers after the replacement" "[[ \"\$(curl_edge deploy.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
 sh "systemctl stop lblobd limds" > /dev/null
 check "a plain http storage URL is refused" "! podman exec -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge $name bash /ops/bundle.sh > $tmp/e.txt 2>&1 && grep -q 'https' $tmp/e.txt"
+
+
+# ---- The deploy path: a fake namespace through the real API, helper and host layer -------------------------------------------
+# The harness is the real code with two stand-ins (Entra's key endpoint, the storage service). Namespace A deploys the fake app.
+# Sub-id ranges are small and inside this container's own user namespace; the outer ids above 40000 are free.
+sh 'cp /ops/e2e-api.sh /tmp/e2e-api.sh; chmod 755 /tmp/e2e-api.sh
+    systemd-run -q --unit=e2ed /ops/bin/e2ed -blobdir /ops/blobs -tokens /tmp/tok -oid-a '$oidA' -oid-b '$oidB' -subid-base 40000 -subid-size 2000 -storage-driver vfs -probe-timeout 20s' > /dev/null
+for i in {1..30}; do if sh 'test -e /tmp/tok/ready'; then break; fi; sleep 1; done
+api()  { sh "/tmp/e2e-api.sh ${(j: :)${(@qq)@}}" }
+body() { # body <version> [env json]
+  local v=$1 env=${2:-'{}'}
+  print -r -- "{\"blob\":\"$oidA/app-$v-${sha[$v]}.tar.gz\",\"sha256\":\"${sha[$v]}\",\"env\":$env}"
+}
+bodyB() { local env=${2:-'{}'}; print -r -- "{\"blob\":\"$oidB/app-$1-${sha[$1]}.tar.gz\",\"sha256\":\"${sha[$1]}\",\"env\":$env}" }
+check "the API answers /healthz" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} http://127.0.0.1:8480/healthz')\" == 200 ]]"
+
+# Token forgeries over HTTP: every one is a bare 401 with an empty body, and nothing is created.
+for t in none forged_audience forged_issuer forged_role forged_expired forged_user forged_none forged_hs256 forged_key forged_kid; do
+  check "forged token '$t' is refused with an empty 401" "[[ \"\$(api call $t POST /v1/deployments '$(body v1)')\" == '401 ' ]]"
+done
+check "a garbage bearer value is refused" "[[ \"\$(sh \"curl -s -o /dev/null -w %{http_code} -H 'Authorization: Bearer x.y.z' -d '{}' http://127.0.0.1:8480/v1/deployments\")\" == 401 ]]"
+check "the forgeries created no user, no unit and no edge block" "! sh 'getent passwd e2eapp; test -e /etc/union/edge.d/e2eapp.conf'"
+check "a blob under another namespace's prefix is a 400" "[[ \"\$(api call a POST /v1/deployments '$(bodyB v1)')\" == '400 ' ]]"
+check "a body with a bad sha256 is a 400" "[[ \"\$(api call a POST /v1/deployments '{\"blob\":\"$oidA/app-v1-${sha[v1]}.tar.gz\",\"sha256\":\"zz\"}')\" == '400 ' ]]"
+check "a protected env key is a 400" "[[ \"\$(api call a POST /v1/deployments '$(body v1 '{"APP_SOCKET":"/x"}')')\" == '400 ' ]]"
+
+# First deployment.
+r=$(api deploy a "$(body v1 '{"APP_TENANT":"t-1"}')") || true
+print -- "first deploy: $r"
+id1=${r#* }
+check "first deployment is healthy" "[[ '$r' == healthy* ]]"
+check "the namespace user has a uid in the namespace range" "[[ \"\$(sh 'id -u e2eapp')\" == 20000 ]]"
+check "sub-id ranges were given to the user" "sh 'grep -q ^e2eapp:40000:2000 /etc/subuid && grep -q ^e2eapp:40000:2000 /etc/subgid'"
+check "the app service is active in the user's manager" "asuser e2eapp systemctl --user is-active union-e2eapp.service"
+check "the unit is root-owned and not writable by the namespace user" "[[ \"\$(sh 'stat -c %U /etc/systemd/user/union-e2eapp.service')\" == root ]]"
+check "the app answers over its socket with the deployed version and the edge's host and scheme" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == 'v1 host=x proto=' ]]"
+check "the app runs as the namespace uid" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/whoami')\" == uid=20000 ]]"
+check "the migration ran as the namespace user, authenticated to Postgres, and wrote into the data directory" "[[ \"\$(sh 'stat -c %u /srv/apps/e2eapp/migrated-v1')\" == 20000 ]]"
+check "the app role owns its database and PUBLIC cannot connect" "sh \"runuser -u postgres -- psql -Atc \\\"select pg_get_userbyid(datdba) from pg_database where datname='e2eapp'\\\" | grep -qx e2eapp && ! runuser -u postgres -- psql -Atc \\\"select 1 from pg_database where datname='e2eapp' and has_database_privilege('public', oid, 'CONNECT')\\\" | grep -q 1\""
+check "a pre-migration dump exists, root-only" "[[ \"\$(sh 'ls /var/lib/union/dumps/e2eapp | wc -l; stat -c %a /var/lib/union/dumps/e2eapp/*')\" == $'1\n600' ]]"
+check "the environment file is root:e2eapp 0640" "[[ \"\$(sh 'stat -c %U:%G:%a /etc/union/apps/e2eapp.env')\" == root:e2eapp:640 ]]"
+check "the container is read-only, capability-free and memory-limited" "[[ \"\$(asuser e2eapp podman inspect --format '{{.HostConfig.ReadonlyRootfs}} {{.EffectiveCaps}} {{.HostConfig.Memory}} {{.HostConfig.SecurityOpt}}' union-e2eapp)\" == 'true [] 67108864 [no-new-privileges]' ]]"
+check "the edge serves the app to the per-zone client certificate, with the host and scheme set by the edge" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == 'v1 host=e2eapp.example.com proto=https' ]]"
+check "the app's own host is closed without the client certificate" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 https://e2eapp.example.com/version'"
+check "the edge user can connect to the app socket (S3)" "sh 'runuser -u union-edge -- curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version | grep -q ^v1'"
+check "another namespace's user cannot connect to the app socket (S3)" "! sh 'runuser -u s1app -- curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version | grep -q ^v1'"
+check "another namespace's user cannot read the app's data directory" "! sh 'runuser -u s1app -- ls /srv/apps/e2eapp'"
+check "another namespace's user cannot read the app's environment file" "! sh 'runuser -u s1app -- cat /etc/union/apps/e2eapp.env'"
+check "the app role cannot connect as another role (peer authentication, from the real unit)" "! sh 'runuser -u e2eapp -- psql -h /var/run/postgresql -U s1app -d s1app -Atc \"select 1\"'"
+
+# Job visibility and the label conflict.
+check "another namespace cannot see the job (404, empty)" "[[ \"\$(api call b GET /v1/deployments/$id1)\" == '404 ' ]]"
+check "the owner can see it" "[[ \"\$(api call a GET /v1/deployments/$id1)\" == 200\ * ]]"
+r=$(api deploy b "$(bodyB v1)") || true
+check "a second namespace asking for the same label fails" "[[ '$r' == failed* ]]"
+check "the label still belongs to the first namespace and keeps serving" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v1* ]] && [[ \"\$(sh 'cat /var/lib/union/state/labels/e2eapp')\" == $oidA ]]"
+
+# Second deployment.
+r=$(api deploy a "$(body v2 '{"APP_TENANT":"t-2"}')") || true
+print -- "second deploy: $r"
+id2=${r#* }
+check "second deployment is healthy and serves the new version" "[[ '$r' == healthy* ]] && [[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
+check "the second migration ran" "sh 'test -e /srv/apps/e2eapp/migrated-v2'"
+check "the new environment replaced the old" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-2 ]]"
+check "the edge now serves the new version" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == v2* ]]"
+
+# A failed health check restores the previous version (v2), with its own environment.
+r=$(api deploy a "$(body v1 '{"APP_FAIL_HEALTH":"1","APP_TENANT":"t-3"}')") || true
+print -- "failing deploy: $r"
+check "a failed health check ends rolled-back" "[[ '$r' == rolled-back* ]]"
+check "the previous version is serving again" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
+check "the previous environment is back" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-2 ]]"
+check "the edge still serves the previous version" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == v2* ]]"
+
+# A failed migration never starts the new image.
+r=$(api deploy a "$(body v1 '{"APP_FAIL_MIGRATE":"1"}')") || true
+print -- "failing migration: $r"
+check "a failed migration fails the job" "[[ '$r' == failed* ]]"
+check "the running version is untouched by a failed migration" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
+check "the app's environment was not replaced by a failed migration" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-2 ]]"
+
+# Rollback: the previous good image (v1), as it was deployed.
+r=$(api rollback a $id2) || true
+print -- "rollback: $r"
+check "rollback is healthy and serves the previous image" "[[ '$r' == healthy* ]] && [[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v1* ]]"
+check "rollback restored the previous environment" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-1 ]]"
+check "a rollback for a job of another namespace is a 404" "[[ \"\$(api call b POST /v1/deployments/$id2/rollback)\" == '404 ' ]]"
+
+# A first deployment that never becomes healthy must not keep running or be exposed.
+r=$(api deploy b "$(bodyB f1 '{"APP_FAIL_HEALTH":"1"}')") || true
+print -- "failing first deploy: $r"
+check "a failed first deployment fails the job" "[[ '$r' == failed* ]]"
+check "it is stopped" "! asuser e2efail systemctl --user is-active union-e2efail.service"
+check "it is not enabled at boot" "! sh 'test -e /etc/systemd/user/default.target.wants/union-e2efail.service'"
+check "it has no edge block" "! sh 'test -e /etc/union/edge.d/e2efail.conf'"
+check "the edge configuration still validates" "sh 'nginx -t'"
+
+# Nothing secret in the logs: neither tokens nor the storage token.
+sh 'journalctl -u e2ed --no-pager > /tmp/e2ed.log'
+check "no token and no storage credential in the harness log" "! sh 'for f in /tmp/tok/a /tmp/tok/b /tmp/tok/forged_*; do grep -qF \"\$(cat \$f)\" /tmp/e2ed.log && exit 0; done; grep -q stub-storage-token /tmp/e2ed.log'"
+check "the harness log recorded the auth refusals by reason" "sh 'grep -q \"auth refused\" /tmp/e2ed.log'"
+sh 'systemctl stop e2ed' > /dev/null || true
 
 bundle > $tmp/run4.txt 2>&1 && rc=0 || rc=$?
 check "a second run after all this still changes nothing" "[[ $rc == 0 ]] && grep -q \"converge: 0 change\" $tmp/run4.txt"

@@ -1,0 +1,691 @@
+package host
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"union.invalid/deploy/internal/descriptor"
+)
+
+// fakeExec records every command and simulates the few that change files this package reads back (groupadd, useradd, usermod,
+// the user manager's bus, pg_dump output). Anything else succeeds silently unless failOn matches.
+type fakeExec struct {
+	t      *testing.T
+	mu     sync.Mutex
+	calls  []string
+	stdins map[string]string
+	cfg    *Config
+	failOn func(c Cmd) error
+	chowns []string
+}
+
+func (f *fakeExec) Run(ctx context.Context, c Cmd) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	line := c.Name + " " + strings.Join(c.Args, " ")
+	f.calls = append(f.calls, line)
+	if c.Stdin != nil {
+		b, _ := io.ReadAll(c.Stdin)
+		if f.stdins == nil {
+			f.stdins = map[string]string{}
+		}
+		f.stdins[line] = string(b)
+	}
+	if f.failOn != nil {
+		if err := f.failOn(c); err != nil {
+			return nil, err
+		}
+	}
+	switch c.Name {
+	case "useradd":
+		uid := c.Args[1]
+		name := c.Args[len(c.Args)-1]
+		appendFile(f.t, f.cfg.PasswdFile, fmt.Sprintf("%s:x:%s:%s::/home/%s:/usr/sbin/nologin\n", name, uid, c.Args[3], name))
+		n, _ := strconv.Atoi(uid)
+		os.MkdirAll(filepath.Join(f.cfg.UserRunRoot, strconv.Itoa(n)), 0o755)
+		os.WriteFile(filepath.Join(f.cfg.UserRunRoot, strconv.Itoa(n), "bus"), nil, 0o600)
+	case "usermod":
+		if c.Args[0] != "--add-subuids" {
+			return nil, nil
+		}
+		name := c.Args[len(c.Args)-1]
+		rng := c.Args[1]
+		lo, _, _ := strings.Cut(rng, "-")
+		appendFile(f.t, f.cfg.SubUIDFile, fmt.Sprintf("%s:%s:%d\n", name, lo, f.cfg.SubIDSize))
+		appendFile(f.t, f.cfg.SubGIDFile, fmt.Sprintf("%s:%s:%d\n", name, lo, f.cfg.SubIDSize))
+	case "runuser":
+		if len(c.Args) > 3 && c.Args[1] == "postgres" && c.Args[3] == "pg_dump" && c.Stdout != nil {
+			io.WriteString(c.Stdout, "DUMP")
+		}
+		if strings.Contains(line, "podman load") {
+			return []byte("Loaded image: localhost/app:v1\n"), nil
+		}
+		if strings.Contains(line, "podman image inspect") {
+			return []byte(strings.Repeat("ab", 32) + "\n"), nil
+		}
+	}
+	return nil, nil
+}
+
+func appendFile(t *testing.T, p, s string) {
+	t.Helper()
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	f.WriteString(s)
+}
+
+func (f *fakeExec) has(sub string) bool {
+	for _, c := range f.calls {
+		if strings.Contains(c, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func newSys(t *testing.T) (*System, *fakeExec, Config) {
+	t.Helper()
+	root := t.TempDir()
+	j := func(p string) string { return filepath.Join(root, p) }
+	fx := &fakeExec{t: t}
+	cfg := Defaults("example.com", fx)
+	cfg.AppsDir, cfg.RunDir, cfg.ConfDir, cfg.UnitDir, cfg.TmpfilesDir = j("srv"), j("run/apps"), j("etc/apps"), j("etc/user"), j("etc/tmpfiles.d")
+	cfg.EdgeDir, cfg.DumpDir, cfg.UIDDir, cfg.PGSocketDir, cfg.HomeRoot, cfg.UserRunRoot = j("edge.d"), j("dumps"), j("uids"), j("pg"), j("home"), j("run/user")
+	cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile = j("passwd"), j("subuid"), j("subgid")
+	cfg.ProbeTimeout, cfg.StartTimeout = 1500*time.Millisecond, time.Second
+	for _, d := range []string{"etc/tmpfiles.d", "etc/user", "etc/apps", "srv", "run/apps", "edge.d"} {
+		os.MkdirAll(j(d), 0o755)
+	}
+	os.WriteFile(cfg.PasswdFile, []byte("root:x:0:0:root:/root:/bin/bash\npostgres:x:106:110::/var/lib/postgresql:/bin/bash\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\n"), 0o644)
+	cfg.Chown = func(p string, uid, gid int) error {
+		fx.chowns = append(fx.chowns, fmt.Sprintf("%s %d %d", filepath.Base(p), uid, gid))
+		return nil
+	}
+	fx.cfg = &cfg
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, fx, cfg
+}
+
+func desc(label string) descriptor.Descriptor {
+	return descriptor.Descriptor{Label: label, HealthPath: "/health", MemoryMiB: 256, Database: "postgres", Migrate: "/app/migrate"}
+}
+
+var image = strings.Repeat("ab", 32)
+
+func TestNewRefusesBadConfig(t *testing.T) {
+	_, fx, cfg := newSys(t)
+	for name, mut := range map[string]func(*Config){
+		"no exec":         func(c *Config) { c.Exec = nil },
+		"domain":          func(c *Config) { c.Domain = "a/b" },
+		"uid range":       func(c *Config) { c.UIDMin = 0 },
+		"subid overlap":   func(c *Config) { c.SubIDBase = 25000 },
+		"subid overflow":  func(c *Config) { c.SubIDBase = 4_000_000_000 },
+		"relative path":   func(c *Config) { c.EdgeDir = "edge.d" },
+		"path with space": func(c *Config) { c.AppsDir = "/srv/my apps" },
+		"unclean path":    func(c *Config) { c.RunDir = "/run/apps/../x" },
+		"pids":            func(c *Config) { c.PidsLimit = 1 },
+	} {
+		c := cfg
+		c.Exec = fx
+		mut(&c)
+		if _, err := New(c); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestEverythingRefusesBadLabelsBeforeRunningAnything(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	for _, l := range []string{"", "a", "Root", "x;rm", "../etc", "a b", "deploy", "1abc", "a\nb", strings.Repeat("a", 30), "x'y"} {
+		d := desc("okname")
+		d.Label = l
+		errs := []error{
+			s.EnsureUser(ctx, l), s.EnsureDatabase(ctx, l), s.Dump(ctx, l), s.Stop(ctx, l),
+			s.Migrate(ctx, l, image, d, nil), s.Start(ctx, l, image, d, nil), s.WriteEdge(ctx, l, d), s.Probe(ctx, l, d),
+		}
+		_, err := s.Load(ctx, l, "/nonexistent")
+		errs = append(errs, err)
+		for i, e := range errs {
+			if e == nil {
+				t.Errorf("label %q: call %d accepted", l, i)
+			}
+		}
+	}
+	if len(fx.calls) != 0 {
+		t.Fatalf("commands ran for bad labels: %v", fx.calls)
+	}
+}
+
+func TestNoCommandEverRunsThroughAShell(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	d := desc("tasks")
+	_ = s.EnsureUser(ctx, "tasks")
+	_ = s.EnsureDatabase(ctx, "tasks")
+	_ = s.Dump(ctx, "tasks")
+	_, _ = s.Load(ctx, "tasks", writeTemp(t, "x"))
+	_ = s.Migrate(ctx, "tasks", image, d, map[string]string{"APP_X": "1"})
+	_ = s.Start(ctx, "tasks", image, d, nil)
+	_ = s.Stop(ctx, "tasks")
+	_ = s.WriteEdge(ctx, "tasks", d)
+	for _, c := range fx.calls {
+		f := strings.Fields(c)
+		for i, w := range f {
+			base := filepath.Base(w)
+			if (i == 0 || (i > 0 && (f[i-1] == "--" || f[i-1] == "env"))) && (base == "sh" || base == "bash" || base == "zsh" || base == "dash") {
+				t.Errorf("shell in %q", c)
+			}
+			if w == "-c" && i > 0 && strings.HasSuffix(f[i-1], "sh") {
+				t.Errorf("shell -c in %q", c)
+			}
+		}
+	}
+}
+
+func writeTemp(t *testing.T, s string) string {
+	p := filepath.Join(t.TempDir(), "a.tar.gz")
+	os.WriteFile(p, []byte(s), 0o600)
+	return p
+}
+
+func TestEnsureUserAllocatesStableUIDsAndSubIDs(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	if err := s.EnsureUser(ctx, "tasks"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureUser(ctx, "budget"); err != nil {
+		t.Fatal(err)
+	}
+	pw, _ := os.ReadFile(cfg.PasswdFile)
+	if !strings.Contains(string(pw), "tasks:x:20000:20000:") || !strings.Contains(string(pw), "budget:x:20001:20001:") {
+		t.Fatalf("passwd: %s", pw)
+	}
+	su, _ := os.ReadFile(cfg.SubUIDFile)
+	if !strings.Contains(string(su), "tasks:1000000:65536") || !strings.Contains(string(su), "budget:1065536:65536") {
+		t.Fatalf("subuid: %s", su)
+	}
+	// Idempotent: a second call neither creates nor re-adds anything.
+	n := len(fx.calls)
+	if err := s.EnsureUser(ctx, "tasks"); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range fx.calls[n:] {
+		if strings.HasPrefix(c, "useradd") || strings.HasPrefix(c, "groupadd") || strings.HasPrefix(c, "usermod") {
+			t.Errorf("repeat created again: %s", c)
+		}
+	}
+	// The tmpfiles drop-in gives the socket directory to the namespace user and the edge group.
+	tf, _ := os.ReadFile(filepath.Join(cfg.TmpfilesDir, "union-tasks.conf"))
+	if !strings.Contains(string(tf), "2750 tasks union-edge") {
+		t.Fatalf("tmpfiles: %s", tf)
+	}
+	// A rebuilt OS disk (empty passwd, recorded uids kept) gives every label its old uid back, whatever order they return in.
+	os.WriteFile(cfg.PasswdFile, []byte("root:x:0:0::/root:/bin/bash\n"), 0o644)
+	os.Remove(cfg.SubUIDFile)
+	os.Remove(cfg.SubGIDFile)
+	if err := s.EnsureUser(ctx, "budget"); err != nil {
+		t.Fatal(err)
+	}
+	pw, _ = os.ReadFile(cfg.PasswdFile)
+	if !strings.Contains(string(pw), "budget:x:20001:20001:") {
+		t.Fatalf("budget lost its uid: %s", pw)
+	}
+	if err := s.EnsureUser(ctx, "newer"); err != nil {
+		t.Fatal(err)
+	}
+	pw, _ = os.ReadFile(cfg.PasswdFile)
+	if !strings.Contains(string(pw), "newer:x:20002:") {
+		t.Fatalf("a new label must not take a recorded uid: %s", pw)
+	}
+}
+
+func TestEnsureUserNeverAdoptsASystemAccount(t *testing.T) {
+	s, fx, _ := newSys(t)
+	for _, l := range []string{"root", "postgres", "www-data"} {
+		if err := s.EnsureUser(context.Background(), l); err == nil {
+			t.Errorf("%s: adopted a system account", l)
+		}
+	}
+	for _, c := range fx.calls {
+		if strings.HasPrefix(c, "loginctl") || strings.HasPrefix(c, "install") {
+			t.Errorf("acted on a system account: %s", c)
+		}
+	}
+}
+
+func TestEnsureUserExhaustion(t *testing.T) {
+	s, _, cfg := newSys(t)
+	cfg2 := cfg
+	cfg2.UIDMax = cfg.UIDMin
+	s2, err := New(cfg2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.EnsureUser(context.Background(), "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.EnsureUser(context.Background(), "second"); err == nil {
+		t.Fatal("allocated past the range")
+	}
+	_ = s
+}
+
+func TestEnsureDatabasePassesTheLabelAsAVariable(t *testing.T) {
+	s, fx, _ := newSys(t)
+	if err := s.EnsureDatabase(context.Background(), "tasks"); err != nil {
+		t.Fatal(err)
+	}
+	c := fx.calls[0]
+	if !strings.HasPrefix(c, "runuser -u postgres -- psql") || !strings.Contains(c, "-v label=tasks") {
+		t.Fatalf("call: %s", c)
+	}
+	sql := fx.stdins[c]
+	for _, want := range []string{"%I", ":'label'", "REVOKE CONNECT", "FROM PUBLIC", `\gexec`} {
+		if !strings.Contains(sql, want) {
+			t.Errorf("sql lacks %q", want)
+		}
+	}
+	if strings.Contains(sql, "tasks") {
+		t.Error("the label is spliced into the SQL text")
+	}
+}
+
+func TestDumpKeepsTheNewestAndDropsFailures(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		if err := s.Dump(ctx, "tasks"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ents, _ := os.ReadDir(filepath.Join(cfg.DumpDir, "tasks"))
+	if len(ents) != cfg.KeepDumps {
+		t.Fatalf("kept %d dumps", len(ents))
+	}
+	fi, _ := ents[0].Info()
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("dump mode %v", fi.Mode().Perm())
+	}
+	b, _ := os.ReadFile(filepath.Join(cfg.DumpDir, "tasks", ents[0].Name()))
+	if string(b) != "DUMP" {
+		t.Errorf("dump content %q", b)
+	}
+	fx.failOn = func(c Cmd) error {
+		if len(c.Args) > 3 && c.Args[3] == "pg_dump" {
+			return fmt.Errorf("boom")
+		}
+		return nil
+	}
+	if err := s.Dump(ctx, "tasks"); err == nil {
+		t.Fatal("a failed dump succeeded")
+	}
+	after, _ := os.ReadDir(filepath.Join(cfg.DumpDir, "tasks"))
+	if len(after) != cfg.KeepDumps {
+		t.Fatalf("a failed dump left a file, or pruned: %d", len(after))
+	}
+}
+
+func TestLoadReturnsTheImageIDAndFeedsTheArchiveOnStdin(t *testing.T) {
+	s, fx, _ := newSys(t)
+	if err := s.EnsureUser(context.Background(), "tasks"); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.Load(context.Background(), "tasks", writeTemp(t, "archive-bytes"))
+	if err != nil || id != image {
+		t.Fatalf("id %q err %v", id, err)
+	}
+	var loadLine string
+	for c := range fx.stdins {
+		if strings.Contains(c, "podman load") {
+			loadLine = c
+		}
+	}
+	if fx.stdins[loadLine] != "archive-bytes" || strings.Contains(loadLine, "a.tar.gz") {
+		t.Fatalf("the archive must arrive on stdin, not by path: %q", loadLine)
+	}
+	if !strings.Contains(loadLine, "runuser -u tasks -- env XDG_RUNTIME_DIR=") {
+		t.Fatalf("load must run as the namespace user: %s", loadLine)
+	}
+}
+
+func TestLoadRefusesStrangeOutput(t *testing.T) {
+	s, fx, _ := newSys(t)
+	s.EnsureUser(context.Background(), "tasks")
+	for _, out := range []string{"", "Loaded image: -rf", "Loaded image: a b", "Loaded image: $(x)"} {
+		out := out
+		fx.failOn = nil
+		s.cfg.Exec = execFunc(func(c Cmd) ([]byte, error) {
+			if strings.Contains(strings.Join(c.Args, " "), "podman load") {
+				return []byte(out), nil
+			}
+			return nil, nil
+		})
+		if _, err := s.Load(context.Background(), "tasks", writeTemp(t, "x")); err == nil {
+			t.Errorf("accepted %q", out)
+		}
+	}
+	// The id from `podman image inspect` must itself be a 64-hex id.
+	s.cfg.Exec = execFunc(func(c Cmd) ([]byte, error) {
+		j := strings.Join(c.Args, " ")
+		if strings.Contains(j, "podman load") {
+			return []byte("Loaded image: localhost/x:1"), nil
+		}
+		return []byte("not-an-id"), nil
+	})
+	if _, err := s.Load(context.Background(), "tasks", writeTemp(t, "x")); err == nil {
+		t.Error("accepted a bad image id")
+	}
+}
+
+type execFunc func(c Cmd) ([]byte, error)
+
+func (f execFunc) Run(_ context.Context, c Cmd) ([]byte, error) { return f(c) }
+
+func TestUnitIsHardenedAndBuiltFromValidatedValuesOnly(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	d := desc("tasks")
+	d.MemoryMiB = 192
+	if err := s.Start(ctx, "tasks", image, d, map[string]string{"APP_TENANT": "t-1", "ASPNETCORE_ENVIRONMENT": "Production"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(cfg.UnitDir, "union-tasks.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := string(b)
+	for _, want := range []string{
+		"ConditionUser=tasks", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges", "--userns=keep-id", "--umask=0007",
+		"--memory=192m", "--memory-swap=192m", "--pids-limit=256", "--env-file=" + filepath.Join(cfg.ConfDir, "tasks.env"),
+		"--volume=" + filepath.Join(cfg.AppsDir, "tasks") + ":/data:rw", "--volume=" + filepath.Join(cfg.RunDir, "tasks") + ":/run/app:rw",
+		"--volume=" + cfg.PGSocketDir + ":" + cfg.PGSocketDir + ":ro", "--env=APP_SOCKET=/run/app/app.sock", "--env=PGUSER=tasks", "Restart=on-failure", " " + image + "\n",
+	} {
+		if !strings.Contains(u, want) {
+			t.Errorf("unit lacks %q\n%s", want, u)
+		}
+	}
+	for _, bad := range []string{"--privileged", "--network=host", "--pid=", "--ipc=", "--cap-add", "--device", "--security-opt=seccomp", "--security-opt=label=disable"} {
+		if strings.Contains(u, bad) {
+			t.Errorf("unit has %q", bad)
+		}
+	}
+	if strings.Count(u, "ExecStart=") != 1 || strings.Contains(u, "ExecStartPre") {
+		t.Error("unit has more than one command")
+	}
+	if len(fx.chowns) == 0 || fx.chowns[0] != "tasks.env 0 20000" {
+		t.Errorf("env file ownership: %v", fx.chowns)
+	}
+	env, _ := os.ReadFile(filepath.Join(cfg.ConfDir, "tasks.env"))
+	if string(env) != "APP_TENANT=t-1\nASPNETCORE_ENVIRONMENT=Production\n" {
+		t.Errorf("env file: %q", env)
+	}
+	if fi, _ := os.Stat(filepath.Join(cfg.ConfDir, "tasks.env")); fi.Mode().Perm() != 0o640 {
+		t.Errorf("env mode %v", fi.Mode().Perm())
+	}
+	if _, err := os.Lstat(filepath.Join(cfg.UnitDir, "default.target.wants", "union-tasks.service")); err != nil {
+		t.Errorf("not enabled: %v", err)
+	}
+}
+
+func TestStartRefusesAnythingNotValidated(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	n := len(fx.calls)
+	bad := map[string]func(*descriptor.Descriptor, *string, map[string]string){
+		"image name":      func(d *descriptor.Descriptor, i *string, e map[string]string) { *i = "localhost/app:v1" },
+		"image upper":     func(d *descriptor.Descriptor, i *string, e map[string]string) { *i = strings.ToUpper(image) },
+		"image injection": func(d *descriptor.Descriptor, i *string, e map[string]string) { *i = image + " --privileged" },
+		"label mismatch":  func(d *descriptor.Descriptor, i *string, e map[string]string) { d.Label = "other" },
+		"memory low":      func(d *descriptor.Descriptor, i *string, e map[string]string) { d.MemoryMiB = 1 },
+		"database":        func(d *descriptor.Descriptor, i *string, e map[string]string) { d.Database = "mysql" },
+		"health path":     func(d *descriptor.Descriptor, i *string, e map[string]string) { d.HealthPath = "/a b" },
+		"env newline":     func(d *descriptor.Descriptor, i *string, e map[string]string) { e["APP_X"] = "1\nPATH=/evil" },
+		"env key":         func(d *descriptor.Descriptor, i *string, e map[string]string) { e["PATH"] = "/evil" },
+		"env key lower":   func(d *descriptor.Descriptor, i *string, e map[string]string) { e["app_x"] = "1" },
+		"env nonascii":    func(d *descriptor.Descriptor, i *string, e map[string]string) { e["APP_X"] = "é" },
+	}
+	for name, mut := range bad {
+		d, i, e := desc("tasks"), image, map[string]string{}
+		mut(&d, &i, e)
+		if err := s.Start(ctx, "tasks", i, d, e); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if err := s.Migrate(ctx, "tasks", i, d, e); err == nil {
+			t.Errorf("%s: migrate accepted", name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(cfg.UnitDir, "union-tasks.service")); err == nil {
+		t.Error("a unit was written for refused input")
+	}
+	for _, c := range fx.calls[n:] {
+		if strings.Contains(c, "systemctl") || strings.Contains(c, "podman") {
+			t.Errorf("ran after refusal: %s", c)
+		}
+	}
+}
+
+func TestMigrateRunsWithNoNetworkAsTheNamespaceUser(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	if err := s.Migrate(ctx, "tasks", image, desc("tasks"), map[string]string{"APP_FAIL_MIGRATE": "1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.cfg.ConfDir, "tasks.env")); err == nil {
+		t.Error("a migration wrote the running app's environment file")
+	}
+	if b, _ := os.ReadFile(filepath.Join(s.cfg.ConfDir, "tasks.migrate.env")); string(b) != "APP_FAIL_MIGRATE=1\n" {
+		t.Errorf("migrate env: %q", b)
+	}
+	var c string
+	for _, x := range fx.calls {
+		if strings.Contains(x, "podman run") {
+			c = x
+		}
+	}
+	for _, want := range []string{"runuser -u tasks --", "--network=none", "--read-only", "--cap-drop=all", "--entrypoint=/app/migrate", "--env-file=" + filepath.Join(s.cfg.ConfDir, "tasks.migrate.env"), "--memory=256m", " " + image} {
+		if !strings.Contains(c, want) {
+			t.Errorf("migrate call lacks %q: %s", want, c)
+		}
+	}
+	d := desc("tasks")
+	d.Migrate = ""
+	if err := s.Migrate(ctx, "tasks", image, d, nil); err == nil {
+		t.Error("migrate without a path")
+	}
+}
+
+func TestStopDisablesAtBoot(t *testing.T) {
+	s, _, cfg := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	s.Start(ctx, "tasks", image, desc("tasks"), nil)
+	if err := s.Stop(ctx, "tasks"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(cfg.UnitDir, "default.target.wants", "union-tasks.service")); err == nil {
+		t.Error("still enabled")
+	}
+	if err := s.Stop(ctx, "tasks"); err != nil {
+		t.Errorf("stopping twice: %v", err)
+	}
+}
+
+func serveSocket(t *testing.T, cfg Config, label string, h http.HandlerFunc) {
+	t.Helper()
+	dir := filepath.Join(cfg.RunDir, label)
+	os.MkdirAll(dir, 0o755)
+	l, err := net.Listen("unix", filepath.Join(dir, "app.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h}
+	go srv.Serve(l)
+	t.Cleanup(func() { srv.Close() })
+}
+
+func TestProbe(t *testing.T) {
+	s, _, cfg := newSys(t)
+	s.EnsureUser(context.Background(), "tasks")
+	var host, proto atomicStr
+	status := 200
+	serveSocket(t, cfg, "tasks", func(w http.ResponseWriter, r *http.Request) {
+		host.set(r.Host)
+		proto.set(r.Header.Get("X-Forwarded-Proto"))
+		if r.URL.Path != "/health" {
+			w.WriteHeader(404)
+			return
+		}
+		w.WriteHeader(status)
+	})
+	if err := s.Probe(context.Background(), "tasks", desc("tasks")); err != nil {
+		t.Fatal(err)
+	}
+	if host.get() != "tasks.example.com" || proto.get() != "https" {
+		t.Errorf("probe sent host %q proto %q", host.get(), proto.get())
+	}
+	status = 500
+	start := time.Now()
+	if err := s.Probe(context.Background(), "tasks", desc("tasks")); err == nil {
+		t.Fatal("500 passed")
+	}
+	if time.Since(start) < time.Second {
+		t.Error("gave up before the timeout")
+	}
+	status = 302
+	if err := s.Probe(context.Background(), "tasks", desc("tasks")); err == nil {
+		t.Fatal("a sign-in redirect counted as healthy")
+	}
+	if err := s.Probe(context.Background(), "gone", desc("gone")); err == nil {
+		t.Fatal("no socket passed")
+	}
+}
+
+type atomicStr struct {
+	mu sync.Mutex
+	v  string
+}
+
+func (a *atomicStr) set(s string) { a.mu.Lock(); a.v = s; a.mu.Unlock() }
+func (a *atomicStr) get() string  { a.mu.Lock(); defer a.mu.Unlock(); return a.v }
+
+func TestWriteEdgeValidatesBeforeReloadAndRestores(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	d := desc("tasks")
+	path := filepath.Join(cfg.EdgeDir, "tasks.conf")
+	if err := s.WriteEdge(ctx, "tasks", d); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	blk := string(b)
+	for _, want := range []string{"server_name tasks.example.com;", "$ssl_client_verify != SUCCESS", "return 444", "proxy_pass http://unix:" + filepath.Join(cfg.RunDir, "tasks", "app.sock") + ";", "proxy_set_header Host $host;"} {
+		if !strings.Contains(blk, want) {
+			t.Errorf("block lacks %q\n%s", want, blk)
+		}
+	}
+	// nginx -t ran before the reload.
+	ti, ri := -1, -1
+	for i, c := range fx.calls {
+		if c == "nginx -t" && ti < 0 {
+			ti = i
+		}
+		if c == "systemctl reload nginx" && ri < 0 {
+			ri = i
+		}
+	}
+	if ti < 0 || ri < 0 || ti > ri {
+		t.Fatalf("order: %v", fx.calls)
+	}
+	// Unchanged: no second test, no second reload.
+	n := len(fx.calls)
+	if err := s.WriteEdge(ctx, "tasks", d); err != nil || len(fx.calls) != n {
+		t.Errorf("repeat acted: %v %v", err, fx.calls[n:])
+	}
+	// A failing test restores the previous block and never reloads.
+	fx.failOn = func(c Cmd) error {
+		if c.Name == "nginx" {
+			return fmt.Errorf("bad")
+		}
+		return nil
+	}
+	d2 := d
+	d2.Label = "tasks"
+	os.WriteFile(path, []byte("# old block\n"), 0o644)
+	n = len(fx.calls)
+	if err := s.WriteEdge(ctx, "tasks", d); err == nil {
+		t.Fatal("invalid config accepted")
+	}
+	if b, _ := os.ReadFile(path); string(b) != "# old block\n" {
+		t.Errorf("previous block not restored: %q", b)
+	}
+	for _, c := range fx.calls[n:] {
+		if strings.Contains(c, "reload") {
+			t.Errorf("reloaded an invalid config: %s", c)
+		}
+	}
+	// A first block that fails leaves nothing behind.
+	if err := s.WriteEdge(ctx, "budget", desc("budget")); err == nil {
+		t.Fatal("accepted")
+	}
+	if _, err := os.Stat(filepath.Join(cfg.EdgeDir, "budget.conf")); err == nil {
+		t.Error("failed first block left in place")
+	}
+	// A failing reload restores and reloads again.
+	fx.failOn = func(c Cmd) error {
+		if c.Name == "systemctl" && len(c.Args) > 0 && c.Args[0] == "reload" {
+			return fmt.Errorf("bad")
+		}
+		return nil
+	}
+	n = len(fx.calls)
+	if err := s.WriteEdge(ctx, "tasks", d); err == nil {
+		t.Fatal("reload failure accepted")
+	}
+	if b, _ := os.ReadFile(path); string(b) != "# old block\n" {
+		t.Errorf("not restored after reload failure: %q", b)
+	}
+	reloads := 0
+	for _, c := range fx.calls[n:] {
+		if strings.Contains(c, "reload") {
+			reloads++
+		}
+	}
+	if reloads != 2 {
+		t.Errorf("reloads %d", reloads)
+	}
+}
+
+func TestWriteEdgeBlockHasNothingFromTheCaller(t *testing.T) {
+	s, _, cfg := newSys(t)
+	d := desc("tasks")
+	d.PublicPaths = []string{"/icon.png"}
+	d.HealthPath = "/h"
+	if err := s.WriteEdge(context.Background(), "tasks", d); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(cfg.EdgeDir, "tasks.conf"))
+	if strings.Contains(string(b), "icon") || strings.Contains(string(b), "/h") {
+		t.Errorf("descriptor text reached the edge block:\n%s", b)
+	}
+}
