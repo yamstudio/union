@@ -90,7 +90,7 @@ variable "image_retention_days" {
 }
 
 variable "backup_retention_days" {
-  description = "Database backups older than this are deleted from the backups container."
+  description = "Database backups older than this are deleted from the backups container. The cold tier bills at least 90 days, so less saves nothing."
   type        = number
-  default     = 35
+  default     = 90
 }

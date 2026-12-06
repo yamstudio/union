@@ -21,7 +21,7 @@ type BackupSystem interface {
 }
 
 // Backup copies every namespace database off the host (the dump is the one the migration safety dump uses). The host identity creates blobs under `<label>/` in a backups container and
-// cannot overwrite or delete them (the container is versioned and the role has no delete), so a compromised host cannot erase history.
+// cannot delete them; an overwrite keeps the old content as a version, so a compromised host cannot erase history.
 type Backup struct {
 	Sys   BackupSystem
 	State *state.Table
