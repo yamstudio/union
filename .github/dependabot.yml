@@ -9,3 +9,7 @@ updates:
     groups:
       actions:
         update-types: [minor, patch]
+  - package-ecosystem: gomod
+    directory: /deploy
+    schedule:
+      interval: weekly

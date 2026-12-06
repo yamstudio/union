@@ -411,6 +411,10 @@ Tasks first (empty database), budget second (data), one at a time.
 - **What converge does today** (skeleton): installs the package set, the platform's system users and directories, the `inet union` nftables table (input policy drop, 443 only, per-source new-connection limit, per-uid egress denial for the app uid range 20000 to 29999 covering loopback, link-local including the metadata address, RFC 1918 and CGNAT), Postgres on a unix socket with the single generic peer rule, unattended security updates with the night-window reboot, and the SSH password-login-off drop-in. The edge, ACME or origin certificate handling, the deploy service and `healthd` are added with their components. The bundle (`build-bundle.zsh`) embeds the script next to its sha256 and refuses a mismatch.
 - **Not tested natively:** the test ran on x86-64; the script has no architecture-specific step, and S10 still needs a run on arm64.
 
+### Deploy service: state
+
+`deploy/` is a Go module (one dependency: a JWT library). Built and tested so far: `internal/token` (RS256 only, exact issuer, audience in either form, `deploy` role, app-only token, GUID `oid`, mandatory `exp` and `nbf`, bounded key-set refresh that forged key ids cannot amplify, key-location headers refused, one opaque error for every failure) and `internal/request` (strict JSON, blob must be `<oid>/<name>-<sha256>.tar.gz` under the caller's own prefix, allow-listed `env` keys with platform-steering variables reserved, label grammar and reserved labels). The forgery suite covers wrong audience, issuer, role, `alg` (none, HS256 keyed with the public key, RS384/512), expiry, not-before, user tokens, swapped payloads, a different key under a known `kid`, unknown `kid`, and oversized input; mutation checks confirmed each rule is load-bearing. Not yet built: the HTTP server and rate limits, the job store, the privileged helper and its socket, the blob download and hash check, load, migrate, start and rollback.
+
 ## 16. Spikes and open items (not run)
 
 Each is a design input to run only on the owner's say-so.
