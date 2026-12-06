@@ -8,6 +8,16 @@ variable "location" {
   type        = string
 }
 
+variable "resource_group_name" {
+  description = "Name of the resource group that holds every platform resource. Chosen by the owner, not derived from the codename. Supplied in the gitignored tfvars."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._()-]{1,89}[A-Za-z0-9_()-]$", var.resource_group_name))
+    error_message = "resource_group_name must be 2 to 90 characters of letters, digits, dot, underscore, hyphen or parentheses, and must not end with a dot."
+  }
+}
+
 variable "name" {
   description = "The deployment's codename, the prefix of every resource name (no hyphen: resources are <name><purpose>, identities are <name>-<purpose>). Supplied in the gitignored tfvars."
   type        = string
@@ -77,16 +87,4 @@ variable "image_retention_days" {
   description = "Image archives older than this are deleted from the images container."
   type        = number
   default     = 30
-}
-
-variable "snapshot_schedule" {
-  description = "ISO 8601 repeating interval for the data disk's incremental snapshots."
-  type        = string
-  default     = "R/2026-01-01T03:00:00+00:00/P1D"
-}
-
-variable "snapshot_retention" {
-  description = "How long a snapshot is kept (ISO 8601 duration). Snapshots are restore points, not backups."
-  type        = string
-  default     = "P14D"
 }

@@ -7,7 +7,7 @@ The project is **union** (what it is). It is deployed as **Unicorn** (what exist
 | Where | Name | Example |
 |---|---|---|
 | Go module and packages | codename | `yamstudio.unicorn/deploy` |
-| Azure resources | codename, no hyphen, `<codename><purpose>` | `<codename>vnet`, `<codename>vault` (set by the `name` variable) |
+| Azure resources | codename, no hyphen, `<codename><purpose>` | `<codename>vnet`, `<codename>nsg` (set by the `name` variable) |
 | Entra applications and identities | codename, hyphen, `<codename>-<purpose>` | `<codename>-<purpose>` |
 | The deploy API's identifier URI (the audience of every deploy token) | codename | `api://unicorn` |
 | Terraform state key | codename | `<codename>.tfstate` (one container per layer) |

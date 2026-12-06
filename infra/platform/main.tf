@@ -1,5 +1,5 @@
 resource "azurerm_resource_group" "main" {
-  name     = "${var.name}platform"
+  name     = var.resource_group_name
   location = var.location
 }
 
@@ -137,15 +137,9 @@ resource "azurerm_virtual_machine_data_disk_attachment" "data" {
 
 # ---- storage -----------------------------------------------------------------------------------------------------------------
 
-resource "random_string" "storage_suffix" {
-  length  = 6
-  upper   = false
-  special = false
-}
-
 # Entra-only: no account keys, no shared access signatures, no public blobs.
 resource "azurerm_storage_account" "main" {
-  name                            = "${substr(replace(var.name, "-", ""), 0, 16)}${random_string.storage_suffix.result}"
+  name                            = "${var.name}stg"
   location                        = azurerm_resource_group.main.location
   resource_group_name             = azurerm_resource_group.main.name
   account_tier                    = "Standard"
@@ -196,6 +190,21 @@ resource "azurerm_storage_container" "state_platform" {
   container_access_type = "private"
 }
 
+# The owner's own login reads and writes the Terraform state: a data-plane right that subscription ownership does not include. It is
+# limited to the two state containers, so the owner's login has no standing access to the images or the edge material.
+data "azurerm_client_config" "current" {}
+
+resource "azurerm_role_assignment" "operator_state" {
+  for_each = {
+    platform = azurerm_storage_container.state_platform.id
+    identity = azurerm_storage_container.state_identity.id
+  }
+
+  scope                = each.value
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = data.azurerm_client_config.current.object_id
+}
+
 # Old image archives expire. The host keeps images in its own stores, but a rebuilt host fetches the current and previous archive of each
 # app from here again, so the retention must exceed the longest gap between deployments of any app (DESIGN.md, R18).
 resource "azurerm_storage_management_policy" "images" {
@@ -217,55 +226,6 @@ resource "azurerm_storage_management_policy" "images" {
       }
     }
   }
-}
-
-# ---- restore points ----------------------------------------------------------------------------------------------------------
-# Scheduled incremental snapshots of the data disk, managed by Azure outside the VM: no snapshot credential on the host. They are
-# crash-consistent restore points, not backups (same region, same subscription). Full backup is deferred (D3).
-
-resource "azurerm_data_protection_backup_vault" "main" {
-  name                = "${var.name}vault"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-  datastore_type      = "VaultStore"
-  redundancy          = "LocallyRedundant"
-
-  identity {
-    type = "SystemAssigned"
-  }
-}
-
-resource "azurerm_role_assignment" "vault_snapshot_contributor" {
-  scope                = azurerm_resource_group.main.id
-  role_definition_name = "Disk Snapshot Contributor"
-  principal_id         = azurerm_data_protection_backup_vault.main.identity[0].principal_id
-}
-
-resource "azurerm_role_assignment" "vault_disk_reader" {
-  scope                = azurerm_managed_disk.data.id
-  role_definition_name = "Disk Backup Reader"
-  principal_id         = azurerm_data_protection_backup_vault.main.identity[0].principal_id
-}
-
-resource "azurerm_data_protection_backup_policy_disk" "data" {
-  name                            = "${var.name}datasnapshots"
-  vault_id                        = azurerm_data_protection_backup_vault.main.id
-  backup_repeating_time_intervals = [var.snapshot_schedule]
-  default_retention_duration      = var.snapshot_retention
-}
-
-resource "azurerm_data_protection_backup_instance_disk" "data" {
-  name                         = "${var.name}data"
-  location                     = azurerm_resource_group.main.location
-  vault_id                     = azurerm_data_protection_backup_vault.main.id
-  disk_id                      = azurerm_managed_disk.data.id
-  snapshot_resource_group_name = azurerm_resource_group.main.name
-  backup_policy_id             = azurerm_data_protection_backup_policy_disk.data.id
-
-  depends_on = [
-    azurerm_role_assignment.vault_snapshot_contributor,
-    azurerm_role_assignment.vault_disk_reader,
-  ]
 }
 
 # ---- delete locks ------------------------------------------------------------------------------------------------------------
