@@ -42,3 +42,32 @@ resource "azurerm_role_assignment" "host_edge_read" {
   role_definition_name = "Storage Blob Data Reader"
   principal_id         = var.host_principal_id
 }
+
+# The release publisher: the identity behind the release workflow's `publish` job. It trusts one GitHub environment of one repository
+# (the environment's required reviewer is the human gate) and can write blobs in the edge container and nowhere else. It holds no
+# secret: GitHub's OIDC token is exchanged for an Entra token. It is not an app's deploy identity and is not granted the deploy role.
+resource "azuread_application" "publisher" {
+  display_name     = "${var.api_name}-publish"
+  sign_in_audience = "AzureADMyOrg"
+}
+
+resource "azuread_service_principal" "publisher" {
+  client_id = azuread_application.publisher.client_id
+}
+
+resource "azuread_application_federated_identity_credential" "publisher" {
+  application_id = azuread_application.publisher.id
+  display_name   = "github-${var.publish_environment}"
+  description    = "The release workflow's publish job, in the ${var.publish_environment} environment."
+  audiences      = ["api://AzureADTokenExchange"]
+  issuer         = "https://token.actions.githubusercontent.com"
+  subject        = "repo:${var.github_repository}:environment:${var.publish_environment}"
+}
+
+resource "azurerm_role_assignment" "publisher_edge_write" {
+  scope                = var.edge_container_id
+  role_definition_name = "Storage Blob Data Contributor"
+  principal_id         = azuread_service_principal.publisher.object_id
+}
+
+data "azuread_client_config" "current" {}

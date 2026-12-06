@@ -14,7 +14,7 @@ union: a shared, low-cost, low-maintenance, portable way to host the owner's sma
 As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of truth): one hardened, auto-updating Debian VM (arm64) on Azure behind a proxying CDN, running each app rootless under its own unix user with a Postgres role and database per app (peer authentication over a unix socket), Entra for every kind of auth, images delivered as blobs, and Terraform plus GitHub CI. Leaving Azure and full backup are deferred. Built and tested: converge and its container test, the deploy service (parser, helper, healthd) driven end to end through the real edge, and the Terraform identity and platform layers (validated offline, never applied).
 
 **Next** (ask before designing anything with real tradeoffs):
-1. The remaining work in `docs/DESIGN.md` section 15 (W6 publisher identity Terraform, W9) and the open spikes in section 16 (S2 to S8, S10).
+1. The remaining work in `docs/DESIGN.md` section 15 (W9) and the open spikes in section 16 (S2 to S8, S10).
 2. D6 (how an app gets its sign-in assertion) is still open.
 3. The owner's one-time steps once real infrastructure is wanted: apply the layers, sign the origin CSR at the CDN, set the per-zone client certificate. Nothing may be applied unasked.
 
