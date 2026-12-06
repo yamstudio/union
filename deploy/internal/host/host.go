@@ -698,6 +698,83 @@ func (s *System) Start(ctx context.Context, label, image string, d descriptor.De
 	return nil
 }
 
+// Usage returns the bytes under the namespace user's image store and under its data directory. It only reads sizes and never follows a
+// link, so a tree the app controls cannot steer it elsewhere.
+func (s *System) Usage(ctx context.Context, label string) (store, data int64, err error) {
+	if err := okLabel(label); err != nil {
+		return 0, 0, err
+	}
+	if store, err = treeSize(ctx, filepath.Join(s.cfg.HomeRoot, label, ".local", "share", "containers")); err != nil {
+		return 0, 0, err
+	}
+	if data, err = treeSize(ctx, filepath.Join(s.cfg.AppsDir, label)); err != nil {
+		return 0, 0, err
+	}
+	return store, data, nil
+}
+
+func treeSize(ctx context.Context, root string) (int64, error) {
+	var n int64
+	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil // a file removed during the walk
+			}
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.Type().IsRegular() {
+			if fi, err := d.Info(); err == nil {
+				n += fi.Size()
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	return n, err
+}
+
+// Prune removes every image in the namespace user's store whose id is not in keep, then dangling layers. An image a container uses is
+// never forced out: podman refuses, and the error is ignored.
+func (s *System) Prune(ctx context.Context, label string, keep []string) error {
+	if err := okLabel(label); err != nil {
+		return err
+	}
+	a, found, err := s.lookup(label)
+	if err != nil || !found {
+		return errors.New("host: no such user")
+	}
+	keepSet := map[string]bool{}
+	for _, k := range keep {
+		if !imageIDRE.MatchString(k) {
+			return invalid("image")
+		}
+		keepSet[k] = true
+	}
+	out, err := s.asUser(ctx, a, nil, "podman", "images", "--all", "--no-trunc", "--format", "{{.Id}}")
+	if err != nil {
+		return fmt.Errorf("podman images: %w", err)
+	}
+	var firstErr error
+	for _, id := range strings.Fields(string(out)) {
+		id = strings.TrimPrefix(id, "sha256:")
+		if !imageIDRE.MatchString(id) || keepSet[id] {
+			continue
+		}
+		if _, err := s.asUser(ctx, a, nil, "podman", "rmi", "--", id); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("podman rmi: %w", err)
+		}
+	}
+	if _, err := s.asUser(ctx, a, nil, "podman", "image", "prune", "--force"); err != nil && firstErr == nil {
+		firstErr = fmt.Errorf("podman prune: %w", err)
+	}
+	return firstErr
+}
+
 // HasImage reports whether the namespace user's store holds the image. Any failure counts as absent: loading it again is idempotent.
 func (s *System) HasImage(ctx context.Context, label, image string) bool {
 	if okLabel(label) != nil || !imageIDRE.MatchString(image) {

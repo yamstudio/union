@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,13 +21,14 @@ import (
 // fakeExec records every command and simulates the few that change files this package reads back (groupadd, useradd, usermod,
 // the user manager's bus, pg_dump output). Anything else succeeds silently unless failOn matches.
 type fakeExec struct {
-	t      *testing.T
-	mu     sync.Mutex
-	calls  []string
-	stdins map[string]string
-	cfg    *Config
-	failOn func(c Cmd) error
-	chowns []string
+	t       *testing.T
+	mu      sync.Mutex
+	calls   []string
+	stdins  map[string]string
+	cfg     *Config
+	failOn  func(c Cmd) error
+	chowns  []string
+	listing string // output of `podman images`
 }
 
 func (f *fakeExec) Run(ctx context.Context, c Cmd) ([]byte, error) {
@@ -69,6 +71,9 @@ func (f *fakeExec) Run(ctx context.Context, c Cmd) ([]byte, error) {
 		}
 		if strings.Contains(line, "podman load") {
 			return []byte("Loaded image: localhost/app:v1\n"), nil
+		}
+		if strings.Contains(line, "podman images") {
+			return []byte(f.listing), nil
 		}
 		if strings.Contains(line, "podman image inspect") {
 			return []byte(strings.Repeat("ab", 32) + "\n"), nil
@@ -413,13 +418,21 @@ func TestUnitIsHardenedAndBuiltFromValidatedValuesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := string(b)
+	if !strings.Contains(u, "\nConditionUser=tasks\n") {
+		t.Errorf("the unit is not pinned to its own user's manager\n%s", u)
+	}
 	for _, want := range []string{
-		"ConditionUser=tasks", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges", "--userns=keep-id", "--umask=0007",
+		"--read-only", "--cap-drop=all", "--security-opt=no-new-privileges", "--userns=keep-id", "--umask=0007",
 		"--memory=192m", "--memory-swap=192m", "--pids-limit=256", "--env-file=" + filepath.Join(cfg.ConfDir, "tasks.env"),
 		"--volume=" + filepath.Join(cfg.AppsDir, "tasks") + ":/data:rw", "--volume=" + filepath.Join(cfg.RunDir, "tasks") + ":/run/app:rw",
 		"--volume=" + cfg.PGSocketDir + ":" + cfg.PGSocketDir + ":ro", "--env=APP_SOCKET=/run/app/app.sock", "--env=PGUSER=tasks", "Restart=on-failure", " " + image + "\n",
 	} {
-		if !strings.Contains(u, want) {
+		if strings.HasPrefix(want, "--") {
+			// a flag must be a whole argument: "--read-only-off" is not "--read-only"
+			if !slices.Contains(strings.Fields(u), want) {
+				t.Errorf("unit lacks the argument %q\n%s", want, u)
+			}
+		} else if !strings.Contains(u, want) {
 			t.Errorf("unit lacks %q\n%s", want, u)
 		}
 	}
@@ -552,9 +565,16 @@ func TestProbe(t *testing.T) {
 	serveSocket(t, cfg, "tasks", func(w http.ResponseWriter, r *http.Request) {
 		host.set(r.Host)
 		proto.set(r.Header.Get("X-Forwarded-Proto"))
+		if r.URL.Path == "/signin" {
+			w.WriteHeader(200) // where a sign-in redirect would lead: reachable, and still not "healthy"
+			return
+		}
 		if r.URL.Path != "/health" {
 			w.WriteHeader(404)
 			return
+		}
+		if status == 302 {
+			w.Header().Set("Location", "/signin")
 		}
 		w.WriteHeader(status)
 	})
@@ -731,5 +751,141 @@ func TestHasImageRefusesNamesAndNonIDs(t *testing.T) {
 	}
 	if s.HasImage(ctx, "Bad;Label", image) || s.Active(ctx, "Bad;Label") || len(fx.calls) != 0 {
 		t.Fatalf("bad label reached the host: %v", fx.calls)
+	}
+}
+
+func TestUsageSumsRegularFilesAndNeverFollowsLinks(t *testing.T) {
+	s, _, cfg := newSys(t)
+	ctx := context.Background()
+	st := filepath.Join(cfg.HomeRoot, "tasks", ".local", "share", "containers")
+	os.MkdirAll(filepath.Join(st, "a", "b"), 0o755)
+	os.WriteFile(filepath.Join(st, "a", "b", "f"), make([]byte, 1000), 0o644)
+	os.WriteFile(filepath.Join(st, "g"), make([]byte, 24), 0o644)
+	big := filepath.Join(t.TempDir(), "big")
+	os.WriteFile(big, make([]byte, 1<<20), 0o644)
+	os.Symlink(big, filepath.Join(st, "link"))
+	os.Symlink(filepath.Dir(big), filepath.Join(st, "dirlink"))
+	os.MkdirAll(filepath.Join(cfg.AppsDir, "tasks"), 0o755)
+	os.WriteFile(filepath.Join(cfg.AppsDir, "tasks", "d"), make([]byte, 77), 0o644)
+	store, data, err := s.Usage(ctx, "tasks")
+	if err != nil || store != 1024 || data != 77 {
+		t.Fatalf("%d %d %v", store, data, err)
+	}
+	if store, data, err = s.Usage(ctx, "nobody"); err != nil || store != 0 || data != 0 {
+		t.Fatalf("missing trees: %d %d %v", store, data, err)
+	}
+	if _, _, err := s.Usage(ctx, "Bad;x"); err == nil {
+		t.Fatal("bad label accepted")
+	}
+}
+
+func TestPruneRemovesEverythingButTheKeptImagesAndNeverForces(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	keep := strings.Repeat("ab", 32)
+	old := strings.Repeat("cd", 32)
+	fx.failOn = nil
+	fx.listing = "sha256:" + keep + "\n" + old + "\nnot-an-id\n"
+	fx.calls = nil
+	if err := s.Prune(ctx, "tasks", []string{keep}); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(fx.calls, "\n")
+	if !strings.Contains(joined, "podman rmi -- "+old) || strings.Contains(joined, "rmi -- "+keep) || strings.Contains(joined, "not-an-id") {
+		t.Fatalf("%s", joined)
+	}
+	if strings.Contains(joined, "rmi --force") || strings.Contains(joined, "rmi -f") {
+		t.Fatalf("an image was forced out: %s", joined)
+	}
+	if err := s.Prune(ctx, "tasks", []string{"latest"}); err == nil {
+		t.Fatal("a non-id keep entry accepted")
+	}
+	if err := s.Prune(ctx, "Bad;x", nil); err == nil {
+		t.Fatal("bad label accepted")
+	}
+}
+
+func TestEnsureUserRefusesInconsistentRecords(t *testing.T) {
+	ctx := context.Background()
+	t.Run("account uid differs from the record", func(t *testing.T) {
+		s, _, cfg := newSys(t)
+		os.MkdirAll(cfg.UIDDir, 0o700)
+		os.WriteFile(filepath.Join(cfg.UIDDir, "tasks"), []byte("20001\n"), 0o600)
+		appendFile(t, cfg.PasswdFile, "tasks:x:20005:20005::/home/tasks:/usr/sbin/nologin\n")
+		// everything else about the account is in order, so only the record mismatch can refuse it
+		os.MkdirAll(filepath.Join(cfg.UserRunRoot, "20005"), 0o755)
+		os.WriteFile(filepath.Join(cfg.UserRunRoot, "20005", "bus"), nil, 0o600)
+		if err := s.EnsureUser(ctx, "tasks"); err == nil {
+			t.Fatal("an account whose uid differs from its record was adopted")
+		}
+	})
+	for _, rec := range []string{"5\n", "29999999\n", "x\n", "19999\n", "30000\n"} {
+		s, _, cfg := newSys(t)
+		os.MkdirAll(cfg.UIDDir, 0o700)
+		os.WriteFile(filepath.Join(cfg.UIDDir, "tasks"), []byte(rec), 0o600)
+		if err := s.EnsureUser(ctx, "tasks"); err == nil || !strings.Contains(err.Error(), "bad uid record") {
+			t.Errorf("record %q: %v", strings.TrimSpace(rec), err)
+		}
+	}
+	for _, rec := range []string{"20000\n", "29999\n"} { // the range's own ends are valid
+		s, _, cfg := newSys(t)
+		os.MkdirAll(cfg.UIDDir, 0o700)
+		os.WriteFile(filepath.Join(cfg.UIDDir, "tasks"), []byte(rec), 0o600)
+		if err := s.EnsureUser(ctx, "tasks"); err != nil {
+			t.Errorf("record %q: %v", strings.TrimSpace(rec), err)
+		}
+	}
+}
+
+func TestNewUIDSkipsAccountsAlreadyInTheRange(t *testing.T) {
+	s, _, cfg := newSys(t)
+	appendFile(t, cfg.PasswdFile, "stray:x:20000:20000::/home/stray:/usr/sbin/nologin\n") // unrecorded, but the uid is taken
+	if err := s.EnsureUser(context.Background(), "tasks"); err != nil {
+		t.Fatal(err)
+	}
+	pw, _ := os.ReadFile(cfg.PasswdFile)
+	if !strings.Contains(string(pw), "tasks:x:20001:") {
+		t.Fatalf("%s", pw)
+	}
+}
+
+func TestEnsureUserRepairsAMissingSubGIDRange(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	s.EnsureUser(ctx, "tasks")
+	os.Remove(cfg.SubGIDFile) // only the gid side lost
+	fx.calls = nil
+	if err := s.EnsureUser(ctx, "tasks"); err != nil {
+		t.Fatal(err)
+	}
+	if !fx.has("usermod --add-subuids 1000000-1065535 --add-subgids 1000000-1065535 tasks") {
+		t.Fatalf("not repaired: %v", fx.calls)
+	}
+}
+
+func TestEnsureUserDirectories(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	s.EnsureUser(context.Background(), "tasks")
+	if !fx.has("install -d -m 0700 -o tasks -g tasks " + filepath.Join(cfg.AppsDir, "tasks")) {
+		t.Fatalf("the data directory is not private to its user: %v", fx.calls)
+	}
+}
+
+func TestEnsureUserRefusesAStorageDriverItDoesNotKnow(t *testing.T) {
+	_, fx, cfg := newSys(t)
+	cfg.Exec = fx
+	cfg.StorageDriver = "zfs\n[storage.options]"
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureUser(context.Background(), "tasks"); err == nil || !strings.Contains(err.Error(), "storage driver") {
+		t.Fatalf("%v", err)
+	}
+	for _, c := range fx.calls {
+		if strings.Contains(c, "storage.conf") {
+			t.Fatalf("a storage configuration was written: %s", c)
+		}
 	}
 }

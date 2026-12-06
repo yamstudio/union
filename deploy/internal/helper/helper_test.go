@@ -69,10 +69,20 @@ type fakeSys struct {
 	slow  time.Duration
 	imgs  map[string]bool // images in the (fake) stores
 	up    map[string]bool // labels whose service runs
+	store int64           // reported image store bytes
+	data  int64           // reported data directory bytes
 }
 
 // wipe is a rebuilt OS disk: no image store, nothing running.
 func (f *fakeSys) wipe() { f.mu.Lock(); f.imgs, f.up = nil, nil; f.mu.Unlock() }
+func (f *fakeSys) Usage(_ context.Context, l string) (int64, int64, error) {
+	f.rec("Usage")
+	return f.store, f.data, f.err("Usage")
+}
+func (f *fakeSys) Prune(_ context.Context, l string, keep []string) error {
+	f.rec("Prune:" + strings.Join(keep, ","))
+	return f.err("Prune")
+}
 func (f *fakeSys) HasImage(_ context.Context, l, img string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -226,7 +236,7 @@ func TestFirstDeployOrderAndRecord(t *testing.T) {
 	}
 	got := r.sys.names()
 	img := r.sys.cur
-	want := "EnsureUser:tasks EnsureDatabase:tasks Load Dump Migrate:" + img + " Start:" + img + ":1 Probe:" + img + " WriteEdge:tasks"
+	want := "EnsureUser:tasks EnsureDatabase:tasks Load Dump Migrate:" + img + " Start:" + img + ":1 Probe:" + img + " WriteEdge:tasks Prune:" + img
 	if got != want {
 		t.Fatalf("\n got %s\nwant %s", got, want)
 	}

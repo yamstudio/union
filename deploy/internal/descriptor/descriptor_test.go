@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -151,4 +152,61 @@ func TestScanIgnoresSymlinksAndOddNames(t *testing.T) {
 	if err != nil || got["union.label"] != "tasks" {
 		t.Fatalf("%v %v", got, err)
 	}
+}
+
+func FuzzScanArchive(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte("not gzip"))
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	cfg, _ := json.Marshal(map[string]any{"config": map[string]any{"Labels": map[string]string{"union.label": "tasks"}}})
+	man := []byte(`[{"Config":"` + strings.Repeat("0", 64) + `.json"}]`)
+	for _, e := range []struct {
+		n string
+		b []byte
+	}{{strings.Repeat("0", 64) + ".json", cfg}, {"manifest.json", man}} {
+		tw.WriteHeader(&tar.Header{Name: e.n, Size: int64(len(e.b)), Mode: 0o644, Typeflag: tar.TypeReg})
+		tw.Write(e.b)
+	}
+	tw.Close()
+	gz.Close()
+	f.Add(buf.Bytes())
+	lim := Limits{MaxEntries: 50, MaxDecompressed: 1 << 20, MaxSmallEntry: 1 << 16, MaxKept: 1 << 17}
+	f.Fuzz(func(t *testing.T, in []byte) {
+		labels, err := ScanArchive(bytes.NewReader(in), lim)
+		if err != nil {
+			return
+		}
+		if len(labels) > 1000 {
+			t.Fatalf("unbounded label set: %d", len(labels))
+		}
+		// Whatever the archive carried, the labels either become a descriptor or are refused; never a panic, never an unvalidated value.
+		if d, err := FromLabels(labels, 256); err == nil {
+			if d.MemoryMiB < 32 || d.MemoryMiB > 256 || d.Label == "" {
+				t.Fatalf("%+v", d)
+			}
+		}
+	})
+}
+
+func FuzzFromLabels(f *testing.F) {
+	f.Add("tasks", "postgres", "/health", "512", "/app/migrate", "/icon.png")
+	f.Add("../x", "mysql", "health", "-1", "migrate", "/etc/passwd")
+	f.Fuzz(func(t *testing.T, label, db, health, mem, migrate, public string) {
+		d, err := FromLabels(map[string]string{"union.label": label, "union.database": db, "union.health-path": health, "union.memory": mem,
+			"union.migrate": migrate, "union.public-paths": public}, 256)
+		if err != nil {
+			return
+		}
+		if d.MemoryMiB < 32 || d.MemoryMiB > 256 || (d.Database != "postgres" && d.Database != "none") || strings.Contains(d.Migrate, "..") || strings.Contains(d.HealthPath, "..") {
+			t.Fatalf("%+v", d)
+		}
+		for _, p := range d.PublicPaths {
+			// a segment of exactly ".." would traverse; "..png" is only a file name
+			if slices.Contains(strings.Split(p, "/"), "..") || !strings.HasPrefix(p, "/") {
+				t.Fatalf("public path %q", p)
+			}
+		}
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -39,8 +40,13 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	defer f.Close()
+	return Read(f)
+}
+
+// Read parses and validates configuration text.
+func Read(r io.Reader) (Config, error) {
 	kv := map[string]string{}
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		ln := strings.TrimSpace(sc.Text())
 		if ln == "" || strings.HasPrefix(ln, "#") {

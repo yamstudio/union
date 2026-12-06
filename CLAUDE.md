@@ -14,7 +14,7 @@ union: a shared, low-cost, low-maintenance, portable way to host the owner's sma
 As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of truth): one hardened, auto-updating Debian VM (arm64) on Azure behind a proxying CDN, running each app rootless under its own unix user with a Postgres role and database per app (peer authentication over a unix socket), Entra for every kind of auth, images delivered as blobs, and Terraform plus GitHub CI. Leaving Azure and full backup are deferred. Built and tested: converge and its container test, the deploy service (parser, helper, healthd) driven end to end through the real edge, and the Terraform identity and platform layers (validated offline, never applied).
 
 **Next** (ask before designing anything with real tradeoffs):
-1. The remaining work in `docs/DESIGN.md` section 15 (W3 to W9) and the open spikes in section 16 (S2 to S8, S10).
+1. The remaining work in `docs/DESIGN.md` section 15 (W7 to W9, plus the Terraform for the release publisher identity) and the open spikes in section 16 (S2 to S8, S10).
 2. D6 (how an app gets its sign-in assertion) is still open.
 3. The owner's one-time steps once real infrastructure is wanted: apply the layers, sign the origin CSR at the CDN, set the per-zone client certificate. Nothing may be applied unasked.
 
@@ -30,7 +30,7 @@ As of 2026-12-05: **the solution is chosen** (`docs/DESIGN.md` is the source of 
 - `.vscode/union.code-workspace`: the VS Code workspace.
 - `docs/DESIGN.md`: the platform and per-app design (decisions, risks, spikes, remaining work).
 - `scripts/check-no-data.zsh` (the data guard), `scripts/setup-hooks.zsh`, `scripts/test.zsh`; `.githooks/pre-commit`; `tests/*.test.zsh`.
-- `.github/workflows/ci.yml` (jobs `guard`, `deploy`, `terraform`), `.github/dependabot.yml`.
+- `.github/workflows/ci.yml` (jobs `guard`, `deploy`, `terraform`), `.github/workflows/release.yml` (on `v*` tags: builds the arm64 binaries and their sha256 values), `.github/dependabot.yml`; `ops/release/build-binaries.sh`.
 - `ops/converge/`: `converge.sh` (bash, runs on the VM), `build-bundle.zsh`, `test-container.zsh` (needs rootless Podman and network, about 8 minutes, not in `scripts/test.zsh`), `e2e-api.sh`, `Containerfile.test`, `Containerfile.child`, `Containerfile.app` (the fake tenant image).
 - `deploy/`: the Go module for the deploy service. `cmd/union-deploy-api`, `cmd/union-deploy-helper`, `cmd/union-healthd` are the product; `cmd/e2estub` and `cmd/e2eapp` are test-only. `internal/` holds token, request, api, jobs, ratelimit, blob, descriptor, state, helper, host, ipc, config, identity, health.
 - `infra/identity/`, `infra/platform/`: Terraform layers (state, plans, tfvars and `backend.hcl` are gitignored; only `*.example` files are tracked).

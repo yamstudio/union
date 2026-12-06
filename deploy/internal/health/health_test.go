@@ -70,6 +70,9 @@ func TestChecks(t *testing.T) {
 	if r := FreeSpace("d", "/", 10, func(string) (uint64, uint64, error) { return 0, 0, errors.New("x") })(context.Background()); r.OK {
 		t.Error("stat error passed")
 	}
+	if r := FreeSpace("d", "/", 10, stat(0, 0))(context.Background()); r.OK || !r.Fatal || r.Detail != "cannot stat" {
+		t.Errorf("a filesystem reporting no size: %+v", r)
+	}
 	if r := CertDays("c", func() (int, error) { return 3, nil }, 7)(context.Background()); r.OK {
 		t.Error("expiring cert passed")
 	}

@@ -35,6 +35,9 @@ func main() {
 	driver := flag.String("storage-driver", "", "container storage driver (empty: the distro default; vfs where overlay is unavailable)")
 	probe := flag.Duration("probe-timeout", 60*time.Second, "how long a new version has to answer its health path")
 	maxMem := flag.Int("max-memory-mib", 512, "platform cap on an app's memory limit")
+	maxNS := flag.Int("max-namespaces", 16, "most labels the platform will bind")
+	storeCap := flag.Int("store-cap-mib", 3072, "one namespace's image store, counting the incoming archive")
+	dataCap := flag.Int("data-cap-mib", 5120, "one namespace's data directory (checked at deploy time)")
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	die := func(msg string, err error) {
@@ -71,6 +74,7 @@ func main() {
 		Cfg: helper.Config{
 			Blob:    &blob.Client{Base: cfg.ImagesURL, Token: id.Token, MaxBytes: 2 << 30},
 			WorkDir: *work, MaxMemoryMiB: *maxMem, Scan: descriptor.DefaultLimits,
+			MaxNamespaces: *maxNS, StoreCapMiB: *storeCap, DataCapMiB: *dataCap,
 		},
 		Sys: sys, State: st,
 	}
