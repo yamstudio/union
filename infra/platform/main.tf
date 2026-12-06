@@ -171,6 +171,26 @@ resource "azurerm_storage_container" "images" {
   container_access_type = "private"
 }
 
+# What an app's deploy identity may do in the images container: create and overwrite blobs, and nothing else (no delete, no read, no
+# listing). There is no built-in role of that shape. Each app's own identity layer assigns it on the images container with a path
+# condition limiting it to the app's own prefix, so a condition written wrong still cannot grant a right this role never had.
+# Nothing here names an app.
+resource "azurerm_role_definition" "image_writer" {
+  name        = "${var.name}-image-writer"
+  scope       = azurerm_resource_group.main.id
+  description = "Create and overwrite blobs. No delete, no read, no listing. Assign with a path condition."
+
+  permissions {
+    actions = []
+    data_actions = [
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+      "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action",
+    ]
+  }
+
+  assignable_scopes = [azurerm_storage_account.main.id]
+}
+
 # The origin certificate and the per-zone client CA, public material the owner places once (D15).
 resource "azurerm_storage_container" "edge" {
   name                  = "edge"
