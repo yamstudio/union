@@ -31,9 +31,9 @@ variable "admin_public_key" {
 }
 
 variable "vm_size" {
-  description = "An Arm burstable size with 2 vCPU and 4 GiB (re-check availability and price in the region first)."
+  description = "An Arm burstable size with 2 vCPU and 4 GiB (re-check the name, availability and price in the region first)."
   type        = string
-  default     = "Standard_B2pts_v2"
+  default     = "Standard_B2pls_v2"
 }
 
 variable "image" {
