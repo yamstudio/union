@@ -26,6 +26,7 @@ type fakeExec struct {
 	stdins map[string]string
 	cfg    *Config
 	failOn func(c Cmd) error
+	chowns []string
 }
 
 func (f *fakeExec) Run(ctx context.Context, c Cmd) ([]byte, error) {
@@ -109,6 +110,10 @@ func newSys(t *testing.T) (*System, *fakeExec, Config) {
 		os.MkdirAll(j(d), 0o755)
 	}
 	os.WriteFile(cfg.PasswdFile, []byte("root:x:0:0:root:/root:/bin/bash\npostgres:x:106:110::/var/lib/postgresql:/bin/bash\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\n"), 0o644)
+	cfg.Chown = func(p string, uid, gid int) error {
+		fx.chowns = append(fx.chowns, fmt.Sprintf("%s %d %d", filepath.Base(p), uid, gid))
+		return nil
+	}
 	fx.cfg = &cfg
 	s, err := New(cfg)
 	if err != nil {
@@ -395,7 +400,7 @@ type execFunc func(c Cmd) ([]byte, error)
 func (f execFunc) Run(_ context.Context, c Cmd) ([]byte, error) { return f(c) }
 
 func TestUnitIsHardenedAndBuiltFromValidatedValuesOnly(t *testing.T) {
-	s, _, cfg := newSys(t)
+	s, fx, cfg := newSys(t)
 	ctx := context.Background()
 	s.EnsureUser(ctx, "tasks")
 	d := desc("tasks")
@@ -425,6 +430,9 @@ func TestUnitIsHardenedAndBuiltFromValidatedValuesOnly(t *testing.T) {
 	}
 	if strings.Count(u, "ExecStart=") != 1 || strings.Contains(u, "ExecStartPre") {
 		t.Error("unit has more than one command")
+	}
+	if len(fx.chowns) == 0 || fx.chowns[0] != "tasks.env 0 20000" {
+		t.Errorf("env file ownership: %v", fx.chowns)
 	}
 	env, _ := os.ReadFile(filepath.Join(cfg.ConfDir, "tasks.env"))
 	if string(env) != "APP_TENANT=t-1\nASPNETCORE_ENVIRONMENT=Production\n" {

@@ -70,7 +70,8 @@ type Config struct {
 	MigrateLimit  time.Duration
 	LoadLimit     time.Duration
 
-	Exec Exec
+	Exec  Exec
+	Chown func(path string, uid, gid int) error // nil means os.Chown; tests record instead (they do not run as root)
 }
 
 // Defaults returns the production layout for a Debian host.
@@ -113,6 +114,9 @@ func New(cfg Config) (*System, error) {
 		if !filepath.IsAbs(p) || p != filepath.Clean(p) || strings.ContainsAny(p, " \t\n\"'\\$%;") {
 			return nil, errors.New("host: path")
 		}
+	}
+	if cfg.Chown == nil {
+		cfg.Chown = os.Chown
 	}
 	return &System{cfg: cfg}, nil
 }
@@ -601,7 +605,7 @@ func (s *System) writeEnv(a account, suffix string, env map[string]string) (stri
 	if err := writeIfChanged(p, b.Bytes(), 0o640); err != nil {
 		return "", err
 	}
-	if err := os.Chown(p, 0, a.gid); err != nil {
+	if err := s.cfg.Chown(p, 0, a.gid); err != nil {
 		return "", err
 	}
 	return p, nil
