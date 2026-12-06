@@ -17,7 +17,7 @@ import (
 
 const (
 	issuer = "https://login.example.com/00000000-0000-0000-0000-000000000001/v2.0"
-	aud    = "api://union-example"
+	aud    = "api://unicorn"
 	audID  = "00000000-0000-0000-0000-0000000000aa"
 	oid    = "12345678-1234-1234-1234-1234567890ab"
 )

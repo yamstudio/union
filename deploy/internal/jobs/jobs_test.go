@@ -3,7 +3,7 @@ package jobs
 import (
 	"testing"
 
-	"union.invalid/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/request"
 )
 
 func TestOwnershipTerminalAndPruning(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"union.invalid/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/request"
 )
 
 // State is the externally visible progress of a job.

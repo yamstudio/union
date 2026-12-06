@@ -9,13 +9,13 @@ import (
 	"log/slog"
 	"os"
 	"sync"
-	"union.invalid/deploy/internal/audit"
+	"yamstudio.unicorn/deploy/internal/audit"
 
-	"union.invalid/deploy/internal/blob"
-	"union.invalid/deploy/internal/descriptor"
-	"union.invalid/deploy/internal/jobs"
-	"union.invalid/deploy/internal/request"
-	"union.invalid/deploy/internal/state"
+	"yamstudio.unicorn/deploy/internal/blob"
+	"yamstudio.unicorn/deploy/internal/descriptor"
+	"yamstudio.unicorn/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/state"
 )
 
 // System is every host change the helper can make. The real implementation runs fixed argument lists as the namespace user (or the

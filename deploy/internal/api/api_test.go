@@ -16,14 +16,14 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
-	"union.invalid/deploy/internal/jobs"
-	"union.invalid/deploy/internal/ratelimit"
-	"union.invalid/deploy/internal/token"
+	"yamstudio.unicorn/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/ratelimit"
+	"yamstudio.unicorn/deploy/internal/token"
 )
 
 const (
 	issuer = "https://login.example.com/00000000-0000-0000-0000-000000000001/v2.0"
-	aud    = "api://union-example"
+	aud    = "api://unicorn"
 	oidA   = "12345678-1234-1234-1234-1234567890ab"
 	oidB   = "abcdefab-1234-1234-1234-1234567890ab"
 	sum    = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

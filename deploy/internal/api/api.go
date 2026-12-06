@@ -11,12 +11,12 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"union.invalid/deploy/internal/audit"
+	"yamstudio.unicorn/deploy/internal/audit"
 
-	"union.invalid/deploy/internal/jobs"
-	"union.invalid/deploy/internal/ratelimit"
-	"union.invalid/deploy/internal/request"
-	"union.invalid/deploy/internal/token"
+	"yamstudio.unicorn/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/ratelimit"
+	"yamstudio.unicorn/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/token"
 )
 
 // Helper does the privileged work for a job and reports progress. It is the only way the API causes any effect on the host.

@@ -13,14 +13,14 @@ import (
 	"syscall"
 	"time"
 
-	"union.invalid/deploy/internal/blob"
-	"union.invalid/deploy/internal/config"
-	"union.invalid/deploy/internal/descriptor"
-	"union.invalid/deploy/internal/helper"
-	"union.invalid/deploy/internal/host"
-	"union.invalid/deploy/internal/identity"
-	"union.invalid/deploy/internal/ipc"
-	"union.invalid/deploy/internal/state"
+	"yamstudio.unicorn/deploy/internal/blob"
+	"yamstudio.unicorn/deploy/internal/config"
+	"yamstudio.unicorn/deploy/internal/descriptor"
+	"yamstudio.unicorn/deploy/internal/helper"
+	"yamstudio.unicorn/deploy/internal/host"
+	"yamstudio.unicorn/deploy/internal/identity"
+	"yamstudio.unicorn/deploy/internal/ipc"
+	"yamstudio.unicorn/deploy/internal/state"
 )
 
 func main() {

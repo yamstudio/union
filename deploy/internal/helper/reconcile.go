@@ -7,8 +7,8 @@ import (
 	"os"
 	"sort"
 
-	"union.invalid/deploy/internal/audit"
-	"union.invalid/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/audit"
+	"yamstudio.unicorn/deploy/internal/request"
 )
 
 // Reconcile brings the host back to what the state on the data disk says, for every bound label: the user (with its recorded uid and

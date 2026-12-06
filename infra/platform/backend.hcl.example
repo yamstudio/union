@@ -2,5 +2,5 @@
 resource_group_name  = "<resource group of the state storage account>"
 storage_account_name = "<state storage account>"
 container_name       = "tfstate-platform"
-key                  = "platform.tfstate"
+key                  = "<codename>.tfstate"
 subscription_id      = "<subscription id>"

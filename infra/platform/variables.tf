@@ -9,13 +9,12 @@ variable "location" {
 }
 
 variable "name" {
-  description = "Name prefix for the resources (lower case letters, digits and hyphens)."
+  description = "The deployment's codename, the prefix of every resource name (no hyphen: resources are <name><purpose>, identities are <name>-<purpose>). Supplied in the gitignored tfvars."
   type        = string
-  default     = "union"
 
   validation {
-    condition     = can(regex("^[a-z][a-z0-9-]{1,15}$", var.name))
-    error_message = "name must be 2 to 16 characters: a lowercase letter, then lowercase letters, digits or hyphens."
+    condition     = can(regex("^[a-z][a-z0-9]{1,15}$", var.name))
+    error_message = "name must be 2 to 16 characters: a lowercase letter, then lowercase letters or digits."
   }
 }
 

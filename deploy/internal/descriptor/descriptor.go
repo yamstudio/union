@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"union.invalid/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/request"
 )
 
 // Descriptor is the validated contract of one image.

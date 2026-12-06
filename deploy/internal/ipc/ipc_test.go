@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"union.invalid/deploy/internal/jobs"
-	"union.invalid/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/request"
 )
 
 type fakeRunner struct {

@@ -8,7 +8,7 @@ import (
 
 func good() map[string]string {
 	return map[string]string{
-		"tenant": "00000000-0000-0000-0000-000000000000", "audience-uri": "api://union-example", "audience-id": "00000000-0000-0000-0000-0000000000aa",
+		"tenant": "00000000-0000-0000-0000-000000000000", "audience-uri": "api://unicorn", "audience-id": "00000000-0000-0000-0000-0000000000aa",
 		"images-url": "https://store.example.net/images", "domain": "example.com",
 	}
 }

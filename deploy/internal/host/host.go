@@ -21,8 +21,8 @@ import (
 	"sync"
 	"time"
 
-	"union.invalid/deploy/internal/descriptor"
-	"union.invalid/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/descriptor"
+	"yamstudio.unicorn/deploy/internal/request"
 )
 
 // Cmd is one command: a program and its argument list. There is no shell anywhere in this package.

@@ -1,12 +1,12 @@
 resource "azurerm_resource_group" "main" {
-  name     = "${var.name}-platform"
+  name     = "${var.name}platform"
   location = var.location
 }
 
 # ---- network -----------------------------------------------------------------------------------------------------------------
 
 resource "azurerm_virtual_network" "main" {
-  name                = "${var.name}-vnet"
+  name                = "${var.name}vnet"
   location            = azurerm_resource_group.main.location
   resource_group_name = azurerm_resource_group.main.name
   address_space       = ["10.20.0.0/24"]
@@ -21,7 +21,7 @@ resource "azurerm_subnet" "main" {
 
 # Only the CDN's ranges reach 443, and nothing else is allowed in (no SSH). mTLS at the edge is the strong layer (D15).
 resource "azurerm_network_security_group" "main" {
-  name                = "${var.name}-nsg"
+  name                = "${var.name}nsg"
   location            = azurerm_resource_group.main.location
   resource_group_name = azurerm_resource_group.main.name
 
@@ -56,7 +56,7 @@ resource "azurerm_subnet_network_security_group_association" "main" {
 }
 
 resource "azurerm_public_ip" "main" {
-  name                = "${var.name}-ip"
+  name                = "${var.name}ip"
   location            = azurerm_resource_group.main.location
   resource_group_name = azurerm_resource_group.main.name
   allocation_method   = "Static"
@@ -64,7 +64,7 @@ resource "azurerm_public_ip" "main" {
 }
 
 resource "azurerm_network_interface" "main" {
-  name                = "${var.name}-nic"
+  name                = "${var.name}nic"
   location            = azurerm_resource_group.main.location
   resource_group_name = azurerm_resource_group.main.name
 
@@ -79,7 +79,7 @@ resource "azurerm_network_interface" "main" {
 # ---- the host ----------------------------------------------------------------------------------------------------------------
 
 resource "azurerm_linux_virtual_machine" "main" {
-  name                            = "${var.name}-host"
+  name                            = "${var.name}host"
   location                        = azurerm_resource_group.main.location
   resource_group_name             = azurerm_resource_group.main.name
   size                            = var.vm_size
@@ -116,7 +116,7 @@ resource "azurerm_linux_virtual_machine" "main" {
 
 # The data disk holds everything that must survive a rebuild of the VM.
 resource "azurerm_managed_disk" "data" {
-  name                 = "${var.name}-data"
+  name                 = "${var.name}data"
   location             = azurerm_resource_group.main.location
   resource_group_name  = azurerm_resource_group.main.name
   storage_account_type = "StandardSSD_LRS"
@@ -224,7 +224,7 @@ resource "azurerm_storage_management_policy" "images" {
 # crash-consistent restore points, not backups (same region, same subscription). Full backup is deferred (D3).
 
 resource "azurerm_data_protection_backup_vault" "main" {
-  name                = "${var.name}-vault"
+  name                = "${var.name}vault"
   location            = azurerm_resource_group.main.location
   resource_group_name = azurerm_resource_group.main.name
   datastore_type      = "VaultStore"
@@ -248,14 +248,14 @@ resource "azurerm_role_assignment" "vault_disk_reader" {
 }
 
 resource "azurerm_data_protection_backup_policy_disk" "data" {
-  name                            = "${var.name}-data-snapshots"
+  name                            = "${var.name}datasnapshots"
   vault_id                        = azurerm_data_protection_backup_vault.main.id
   backup_repeating_time_intervals = [var.snapshot_schedule]
   default_retention_duration      = var.snapshot_retention
 }
 
 resource "azurerm_data_protection_backup_instance_disk" "data" {
-  name                         = "${var.name}-data"
+  name                         = "${var.name}data"
   location                     = azurerm_resource_group.main.location
   vault_id                     = azurerm_data_protection_backup_vault.main.id
   disk_id                      = azurerm_managed_disk.data.id

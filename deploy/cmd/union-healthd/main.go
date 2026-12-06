@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"union.invalid/deploy/internal/audit"
-	"union.invalid/deploy/internal/config"
-	"union.invalid/deploy/internal/health"
-	"union.invalid/deploy/internal/state"
+	"yamstudio.unicorn/deploy/internal/audit"
+	"yamstudio.unicorn/deploy/internal/config"
+	"yamstudio.unicorn/deploy/internal/health"
+	"yamstudio.unicorn/deploy/internal/state"
 )
 
 func statfs(path string) (free, total uint64, err error) {

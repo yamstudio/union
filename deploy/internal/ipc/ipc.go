@@ -17,10 +17,10 @@ import (
 	"strconv"
 	"syscall"
 	"time"
-	"union.invalid/deploy/internal/audit"
+	"yamstudio.unicorn/deploy/internal/audit"
 
-	"union.invalid/deploy/internal/jobs"
-	"union.invalid/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/request"
 )
 
 // maxLine bounds one message in either direction (a request body is at most request.MaxBodyBytes).
