@@ -34,3 +34,8 @@ output "vm_id" {
   description = "Resource id of the VM (scope for a run-command role, D2)."
   value       = azurerm_linux_virtual_machine.main.id
 }
+
+output "image_writer_role_name" {
+  description = "Name of the custom role an app's deploy identity gets on the images container, with a path condition (the app's own identity layer takes it in its tfvars)."
+  value       = azurerm_role_definition.image_writer.name
+}

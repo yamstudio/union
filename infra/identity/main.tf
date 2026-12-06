@@ -64,10 +64,18 @@ resource "azuread_application_federated_identity_credential" "publisher" {
   subject        = "repo:${coalesce(var.github_subject_repository, var.github_repository)}:environment:${var.publish_environment}"
 }
 
+# Contributor on the edge container, limited by a condition to blobs under bin/: the publisher cannot overwrite or delete the origin
+# certificate or the client CA. (Reads and listings are not conditioned.)
+locals {
+  blob_actions = "Microsoft.Storage/storageAccounts/blobServices/containers/blobs"
+}
+
 resource "azurerm_role_assignment" "publisher_edge_write" {
   scope                = var.edge_container_id
   role_definition_name = "Storage Blob Data Contributor"
   principal_id         = azuread_service_principal.publisher.object_id
+  condition_version    = "2.0"
+  condition            = "((!(ActionMatches{'${local.blob_actions}/write'}) AND !(ActionMatches{'${local.blob_actions}/add/action'}) AND !(ActionMatches{'${local.blob_actions}/delete'})) OR @Resource[${local.blob_actions}:path] StringStartsWith 'bin/')"
 }
 
 data "azuread_client_config" "current" {}
