@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
+	"union.invalid/deploy/internal/audit"
 
 	"union.invalid/deploy/internal/blob"
 	"union.invalid/deploy/internal/descriptor"
@@ -59,10 +61,23 @@ type Helper struct {
 	Cfg   Config
 	Sys   System
 	State *state.Table
+	Log   *slog.Logger // audit trail; nil is silent (tests)
 
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
 	bindMu sync.Mutex // the namespace cap and the claim of a new label happen together
+}
+
+// steps returns the recorder for one job: every step writes one audit line with the namespace, job, step name and archive hash.
+func (h *Helper) steps(j jobs.Job) func(step string, err error) error {
+	return func(step string, err error) error {
+		e := audit.Entry{Event: audit.Step, NS: j.NS, Job: j.ID, Step: step, SHA256: j.Request.SHA256, Outcome: audit.OK}
+		if err != nil {
+			e.Outcome, e.Detail = audit.Failed, err.Error()
+		}
+		audit.Log(h.Log, e)
+		return err
+	}
 }
 
 func (h *Helper) lock(ns string) *sync.Mutex {
@@ -89,28 +104,29 @@ func (h *Helper) Run(ctx context.Context, j jobs.Job, progress func(jobs.State, 
 }
 
 func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.State, string)) error {
-	if err := request.Validate(j.Request, j.NS); err != nil {
+	step := h.steps(j)
+	if err := step("validate", request.Validate(j.Request, j.NS)); err != nil {
 		return err
 	}
 	progress(jobs.Loading, "")
 	path, err := h.Cfg.Blob.Download(ctx, j.Request.Blob, j.Request.SHA256, h.Cfg.WorkDir)
-	if err != nil {
+	if step("download", err) != nil {
 		return fmt.Errorf("download: %w", err)
 	}
 	defer os.Remove(path)
 	d, err := h.describe(path)
-	if err != nil {
+	if step("scan", err) != nil {
 		return err
 	}
 	// The label is claimed only after the archive proved to be a valid image of this shape, and before any user exists.
-	if err := h.bind(j.NS, d.Label); err != nil {
+	if err := step("bind", h.bind(j.NS, d.Label)); err != nil {
 		return err
 	}
-	if err := h.Sys.EnsureUser(ctx, d.Label); err != nil {
+	if err := step("user", h.Sys.EnsureUser(ctx, d.Label)); err != nil {
 		return fmt.Errorf("user: %w", err)
 	}
 	if d.Database == "postgres" {
-		if err := h.Sys.EnsureDatabase(ctx, d.Label); err != nil {
+		if err := step("database", h.Sys.EnsureDatabase(ctx, d.Label)); err != nil {
 			return fmt.Errorf("database: %w", err)
 		}
 	}
@@ -118,44 +134,45 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 	if err != nil {
 		return err
 	}
-	if err := h.makeRoom(ctx, d.Label, rec, path); err != nil {
+	if err := step("limits", h.makeRoom(ctx, d.Label, rec, path)); err != nil {
 		return err
 	}
 	image, err := h.Sys.Load(ctx, d.Label, path)
-	if err != nil {
+	if step("load", err) != nil {
 		return fmt.Errorf("load: %w", err)
 	}
 	if d.Database == "postgres" {
 		progress(jobs.Migrating, "")
-		if err := h.Sys.Dump(ctx, d.Label); err != nil {
+		if err := step("dump", h.Sys.Dump(ctx, d.Label)); err != nil {
 			return fmt.Errorf("dump: %w", err)
 		}
 		if d.Migrate != "" {
-			if err := h.Sys.Migrate(ctx, d.Label, image, d, j.Request.Env); err != nil {
+			if err := step("migrate", h.Sys.Migrate(ctx, d.Label, image, d, j.Request.Env)); err != nil {
 				return fmt.Errorf("migrate: %w", err) // nothing started yet: the previous version is still running
 			}
 		}
 	}
 	progress(jobs.Starting, "")
-	if err := h.switchTo(ctx, d, image, j.Request.Env); err != nil {
+	if err := step("switch", h.switchTo(ctx, d, image, j.Request.Env)); err != nil {
 		if rec.Current != "" {
-			if h.switchTo(ctx, rec.Desc, rec.Current, rec.Env) == nil {
+			rerr := h.switchTo(ctx, rec.Desc, rec.Current, rec.Env)
+			if step("restore", rerr) == nil {
 				progress(jobs.RolledBack, "previous version restored")
 				return nil
 			}
 			return err
 		}
-		_ = h.Sys.Stop(ctx, d.Label) // a first deployment that never became healthy must not keep running
+		_ = step("stop", h.Sys.Stop(ctx, d.Label)) // a first deployment that never became healthy must not keep running
 		return err
 	}
 	rec.Label, rec.Previous, rec.PrevEnv, rec.PrevDesc = d.Label, rec.Current, rec.Env, rec.Desc
 	rec.PrevBlob, rec.PrevSHA, rec.CurBlob, rec.CurSHA = rec.CurBlob, rec.CurSHA, j.Request.Blob, j.Request.SHA256
 	rec.Current, rec.Env, rec.Desc = image, j.Request.Env, d
-	if err := h.State.Save(j.NS, rec); err != nil {
+	if err := step("record", h.State.Save(j.NS, rec)); err != nil {
 		return fmt.Errorf("record: %w", err)
 	}
 	// What is no longer current or previous is dead weight; a failure here only leaves it for the next deployment.
-	_ = h.Sys.Prune(ctx, d.Label, keepList(rec))
+	_ = step("prune", h.Sys.Prune(ctx, d.Label, keepList(rec)))
 	progress(jobs.Healthy, "")
 	return nil
 }
@@ -236,9 +253,10 @@ func (h *Helper) rollback(ctx context.Context, j jobs.Job, progress func(jobs.St
 	if err != nil || !ok || rec.Previous == "" {
 		return errors.New("nothing to roll back to")
 	}
+	step := h.steps(jobs.Job{ID: j.ID, NS: j.NS, Request: request.Deployment{SHA256: rec.PrevSHA}})
 	progress(jobs.Starting, "")
-	if err := h.switchTo(ctx, rec.PrevDesc, rec.Previous, rec.PrevEnv); err != nil {
-		if h.switchTo(ctx, rec.Desc, rec.Current, rec.Env) == nil {
+	if err := step("switch", h.switchTo(ctx, rec.PrevDesc, rec.Previous, rec.PrevEnv)); err != nil {
+		if step("restore", h.switchTo(ctx, rec.Desc, rec.Current, rec.Env)) == nil {
 			progress(jobs.RolledBack, "current version restored")
 			return nil
 		}
@@ -246,7 +264,7 @@ func (h *Helper) rollback(ctx context.Context, j jobs.Job, progress func(jobs.St
 	}
 	rec.Current, rec.Previous, rec.Env, rec.PrevEnv, rec.Desc, rec.PrevDesc = rec.Previous, rec.Current, rec.PrevEnv, rec.Env, rec.PrevDesc, rec.Desc
 	rec.CurBlob, rec.CurSHA, rec.PrevBlob, rec.PrevSHA = rec.PrevBlob, rec.PrevSHA, rec.CurBlob, rec.CurSHA
-	if err := h.State.Save(j.NS, rec); err != nil {
+	if err := step("record", h.State.Save(j.NS, rec)); err != nil {
 		return fmt.Errorf("record: %w", err)
 	}
 	progress(jobs.Healthy, "")

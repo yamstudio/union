@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -145,5 +146,57 @@ func App(label, socket, path, host string) Check {
 		}
 		resp.Body.Close()
 		return Result{Name: "app " + label, OK: resp.StatusCode == http.StatusOK, Detail: fmt.Sprintf("status %d", resp.StatusCode)}
+	}
+}
+
+// RebootRequired reports a pending reboot (the file unattended upgrades leave). Never fatal: the night window reboots by itself, so it
+// only turns unhealthy-looking when the reboot has waited longer than warnAfter.
+func RebootRequired(name, path string, now func() time.Time, warnAfter time.Duration) Check {
+	return func(context.Context) Result {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return Result{Name: name, OK: true, Detail: "none pending"}
+		}
+		age := now().Sub(fi.ModTime())
+		return Result{Name: name, OK: age < warnAfter, Detail: fmt.Sprintf("reboot pending for %dh", int(age.Hours()))}
+	}
+}
+
+// ConvergeVerified reads the record converge's verify step leaves ("<epoch seconds> ok|failed"). It is not OK when verification never
+// ran, last failed, or is older than maxAge. Never fatal: it says the host may have drifted, not that it is down.
+func ConvergeVerified(name, path string, now func() time.Time, maxAge time.Duration) Check {
+	return func(context.Context) Result {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return Result{Name: name, Detail: "never verified"}
+		}
+		f := strings.Fields(string(b))
+		if len(f) != 2 {
+			return Result{Name: name, Detail: "unreadable record"}
+		}
+		sec, err := strconv.ParseInt(f[0], 10, 64)
+		if err != nil || sec <= 0 {
+			return Result{Name: name, Detail: "unreadable record"}
+		}
+		age := now().Sub(time.Unix(sec, 0))
+		switch {
+		case f[1] != "ok":
+			return Result{Name: name, Detail: "last verification failed"}
+		case age > maxAge:
+			return Result{Name: name, Detail: fmt.Sprintf("last verified %d days ago", int(age.Hours()/24))}
+		}
+		return Result{Name: name, OK: true, Detail: fmt.Sprintf("verified %d days ago", int(age.Hours()/24))}
+	}
+}
+
+// FailureBurst is the signal an alert will later hang on (D9): it is not OK when the deploy service recorded threshold or more failed
+// or refused events in the window the count covers. Never fatal.
+func FailureBurst(name string, count func(context.Context) (int, error), threshold int) Check {
+	return func(ctx context.Context) Result {
+		n, err := count(ctx)
+		if err != nil {
+			return Result{Name: name, Detail: "cannot read the audit trail"}
+		}
+		return Result{Name: name, OK: n < threshold, Detail: fmt.Sprintf("%d failures recently", n)}
 	}
 }

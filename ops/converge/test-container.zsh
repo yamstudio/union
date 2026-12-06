@@ -363,8 +363,15 @@ check "the previous image was brought back too: a rollback works after a rebuild
 
 # Nothing secret in the logs: neither tokens nor the storage token.
 sh 'journalctl -u union-deploy-api -u union-deploy-helper -u e2estub --no-pager > /tmp/e2ed.log'
+check "the audit trail names the namespace, the step and the archive hash for the first deployment" "sh 'grep -q \"audit=1 event=step ns=$oidA job=.* step=switch sha256=${sha[v1]} outcome=ok\" /tmp/e2ed.log'"
+check "a failed deployment step is audited as failed" "sh 'grep -q \"audit=1 event=step ns=$oidA .* step=migrate sha256=${sha[v1]} outcome=failed\" /tmp/e2ed.log'"
+check "the reconcile pass is audited per step" "sh 'grep -q \"audit=1 event=reconcile ns=$oidA job=- step=edge sha256=${sha[v1]} outcome=ok\" /tmp/e2ed.log'"
+check "converge recorded that its verification passed" "[[ \"\$(sh 'cut -d\" \" -f2 /var/lib/union/converge-verify')\" == ok ]]"
+sh 'systemctl start union-healthd.service' > /dev/null || true
+check "healthd reports the failure burst the forged tokens caused" "sh 'journalctl -u union-healthd --no-pager | grep -q \"deploy failures\"'"
+check "a failure burst is a signal, not an outage: /healthz stays 200" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve deploy.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://deploy.example.com/healthz')\" == 200 ]]"
 check "no token and no storage credential in the harness log" "! sh 'for f in /var/lib/e2e/tok/a /var/lib/e2e/tok/b /var/lib/e2e/tok/forged_*; do grep -qF \"\$(cat \$f)\" /tmp/e2ed.log && exit 0; done; grep -q stub-storage-token /tmp/e2ed.log'"
-check "the harness log recorded the auth refusals by reason" "sh 'grep -q \"auth refused\" /tmp/e2ed.log'"
+check "the harness log recorded the auth refusals by reason" "sh 'grep -q \"event=auth-refused\" /tmp/e2ed.log'"
 sh 'systemctl stop e2estub' > /dev/null || true
 
 bundle_dep > $tmp/run4.txt 2>&1 && rc=0 || rc=$?

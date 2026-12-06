@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -101,5 +102,64 @@ func TestAppCheckIsNeverFatalAndFollowsStatus(t *testing.T) {
 	}
 	if r := App("x", filepath.Join(dir, "none"), "/health", "h")(context.Background()); r.OK || r.Fatal {
 		t.Errorf("missing socket: %+v", r)
+	}
+}
+
+func TestRebootRequired(t *testing.T) {
+	now := time.Now()
+	p := filepath.Join(t.TempDir(), "reboot-required")
+	chk := RebootRequired("reboot", p, func() time.Time { return now }, 72*time.Hour)
+	if r := chk(context.Background()); !r.OK || r.Fatal {
+		t.Errorf("nothing pending: %+v", r)
+	}
+	os.WriteFile(p, nil, 0o644)
+	os.Chtimes(p, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	if r := chk(context.Background()); !r.OK || r.Fatal {
+		t.Errorf("a recent pending reboot is the night window's job: %+v", r)
+	}
+	os.Chtimes(p, now.Add(-80*time.Hour), now.Add(-80*time.Hour))
+	if r := chk(context.Background()); r.OK || r.Fatal {
+		t.Errorf("an overdue reboot must show, never as fatal: %+v", r)
+	}
+}
+
+func TestConvergeVerified(t *testing.T) {
+	now := time.Unix(2_000_000_000, 0)
+	p := filepath.Join(t.TempDir(), "v")
+	chk := ConvergeVerified("verify", p, func() time.Time { return now }, 45*24*time.Hour)
+	if r := chk(context.Background()); r.OK || r.Fatal {
+		t.Errorf("never verified: %+v", r)
+	}
+	write := func(s string) { os.WriteFile(p, []byte(s), 0o644) }
+	for body, wantOK := range map[string]bool{
+		"1999990000 ok\n":                       true,
+		"1999990000 failed\n":                   false,
+		"1990000000 ok\n":                       false, // 115 days old
+		"garbage\n":                             false,
+		"abc ok\n":                              false,
+		"0 ok\n":                                false,
+		"1999990000 ok extra\n":                 false,
+		"1999990000\n":                          false,
+		fmt.Sprintf("%d ok\n", now.Unix()+9999): true, // clock skew into the future is not a failure
+	} {
+		write(body)
+		if r := chk(context.Background()); r.OK != wantOK || r.Fatal {
+			t.Errorf("%q: %+v", body, r)
+		}
+	}
+}
+
+func TestFailureBurst(t *testing.T) {
+	count := func(n int, err error) func(context.Context) (int, error) {
+		return func(context.Context) (int, error) { return n, err }
+	}
+	for _, c := range []struct {
+		n    int
+		err  error
+		want bool
+	}{{0, nil, true}, {9, nil, true}, {10, nil, false}, {500, nil, false}, {0, errors.New("x"), false}} {
+		if r := FailureBurst("burst", count(c.n, c.err), 10)(context.Background()); r.OK != c.want || r.Fatal {
+			t.Errorf("%d %v: %+v", c.n, c.err, r)
+		}
 	}
 }

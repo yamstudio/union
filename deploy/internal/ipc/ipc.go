@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+	"union.invalid/deploy/internal/audit"
 
 	"union.invalid/deploy/internal/jobs"
 	"union.invalid/deploy/internal/request"
@@ -119,7 +120,7 @@ func (s *Server) handle(ctx context.Context, c *net.UnixConn) {
 	}
 	uid, err := peer(c)
 	if err != nil || uid != s.AllowedUID {
-		s.Log.Warn("helper connection refused", "peer_uid", uid) // before reading anything
+		audit.Log(s.Log, audit.Entry{Event: audit.Connection, Outcome: audit.Refused, Detail: "peer_uid=" + strconv.FormatUint(uint64(uid), 10)}) // before reading anything
 		return
 	}
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -148,12 +149,12 @@ func (s *Server) handle(ctx context.Context, c *net.UnixConn) {
 		defer func() {
 			if r := recover(); r != nil {
 				panicked = true
-				s.Log.Error("helper panic")
+				audit.Log(s.Log, audit.Entry{Event: audit.Panic, NS: req.NS, Outcome: audit.Failed})
 			}
 		}()
 		runErr := s.Runner.Run(jctx, j, func(st jobs.State, reason string) { _ = enc.Encode(Message{State: string(st), Reason: reason}) })
 		if runErr != nil {
-			s.Log.Info("job failed", "ns", req.NS, "detail", runErr.Error())
+			audit.Log(s.Log, audit.Entry{Event: audit.Job, NS: req.NS, SHA256: req.Deploy.SHA256, Outcome: audit.Failed, Detail: runErr.Error()})
 		}
 		_ = enc.Encode(Message{Done: true, Failed: runErr != nil})
 	}()

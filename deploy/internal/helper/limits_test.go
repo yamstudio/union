@@ -1,10 +1,13 @@
 package helper
 
 import (
+	"bytes"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 
+	"union.invalid/deploy/internal/audit"
 	"union.invalid/deploy/internal/jobs"
 )
 
@@ -105,5 +108,42 @@ func TestNamespaceCap(t *testing.T) {
 	// the namespace that is already bound keeps deploying
 	if err, _ := r.run(r.put(t, nsA, labels("tasks", "none"), "v2", "2")); err != nil {
 		t.Fatalf("existing namespace refused: %v", err)
+	}
+}
+
+func TestEveryStepIsAuditedWithNamespaceStepAndHash(t *testing.T) {
+	r := newRig(t)
+	var buf bytes.Buffer
+	r.h.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	j := r.put(t, nsA, labels("tasks", "postgres"), "v1", "s3cr3t-value")
+	if err, _ := r.run(j); err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	for _, ln := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if !strings.Contains(ln, "audit=1 event=step ns="+nsA+" job="+j.ID+" step=") || !strings.Contains(ln, " sha256="+j.Request.SHA256+" outcome=ok") {
+			t.Errorf("line without namespace, step and hash: %s", ln)
+		}
+		_, after, _ := strings.Cut(ln, " step=")
+		steps = append(steps, strings.Fields(after)[0])
+	}
+	if got, want := strings.Join(steps, " "), "validate download scan bind user database limits load dump migrate switch record prune"; got != want {
+		t.Fatalf("\n got %s\nwant %s", got, want)
+	}
+	if strings.Contains(buf.String(), "s3cr3t") {
+		t.Fatal("an environment value reached the audit trail")
+	}
+}
+
+func TestAFailedStepIsAuditedAsFailed(t *testing.T) {
+	r := newRig(t)
+	var buf bytes.Buffer
+	r.h.Log = slog.New(slog.NewTextHandler(&buf, nil))
+	r.sys.fail["Dump"] = errors.New("disk full")
+	j := r.put(t, nsA, labels("tasks", "postgres"), "v1", "1")
+	r.run(j)
+	out := buf.String()
+	if !strings.Contains(out, "step=dump sha256="+j.Request.SHA256+" outcome=failed") || audit.CountFailures(strings.NewReader(out)) != 1 {
+		t.Fatalf("%s", out)
 	}
 }

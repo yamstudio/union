@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"union.invalid/deploy/internal/audit"
 
 	"union.invalid/deploy/internal/jobs"
 	"union.invalid/deploy/internal/ratelimit"
@@ -94,12 +95,12 @@ func (s *Server) auth(w http.ResponseWriter, r *http.Request) (string, bool) {
 		if te, ok := err.(*token.Error); ok {
 			reason = te.Reason
 		}
-		s.Log.Info("auth refused", "reason", reason) // operator-only; never in the response, never the token
+		audit.Log(s.Log, audit.Entry{Event: audit.AuthRefused, Outcome: audit.Refused, Detail: reason}) // operator-only; never in the response, never the token
 		status(w, http.StatusUnauthorized)
 		return "", false
 	}
 	if s.PerNS != nil && !s.PerNS.Allow(c.OID) {
-		s.Log.Info("rate limited", "ns", c.OID)
+		audit.Log(s.Log, audit.Entry{Event: audit.RateLimited, NS: c.OID, Outcome: audit.Refused})
 		status(w, http.StatusTooManyRequests)
 		return "", false
 	}
@@ -125,7 +126,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := request.ParseDeployment(http.MaxBytesReader(w, r.Body, request.MaxBodyBytes), ns)
 	if err != nil {
-		s.Log.Info("bad request", "ns", ns, "detail", err.Error())
+		audit.Log(s.Log, audit.Entry{Event: audit.BadRequest, NS: ns, Outcome: audit.Refused, Detail: err.Error()})
 		status(w, http.StatusBadRequest)
 		return
 	}
@@ -134,7 +135,7 @@ func (s *Server) create(w http.ResponseWriter, r *http.Request) {
 		status(w, http.StatusConflict)
 		return
 	}
-	s.Log.Info("accepted", "ns", ns, "job", j.ID, "sha256", d.SHA256)
+	audit.Log(s.Log, audit.Entry{Event: audit.Accepted, NS: ns, Job: j.ID, SHA256: d.SHA256, Outcome: audit.OK})
 	s.start(j)
 	writeJob(w, http.StatusAccepted, j)
 }
@@ -176,7 +177,7 @@ func (s *Server) rollback(w http.ResponseWriter, r *http.Request) {
 		status(w, http.StatusConflict)
 		return
 	}
-	s.Log.Info("rollback accepted", "ns", ns, "job", j.ID, "target", id)
+	audit.Log(s.Log, audit.Entry{Event: audit.Rollback, NS: ns, Job: j.ID, Outcome: audit.OK, Detail: "target=" + id})
 	s.start(j)
 	writeJob(w, http.StatusAccepted, j)
 }
@@ -196,13 +197,13 @@ func (s *Server) start(j jobs.Job) {
 		defer cancel()
 		defer func() {
 			if rec := recover(); rec != nil {
-				s.Log.Error("helper panic", "job", j.ID)
+				audit.Log(s.Log, audit.Entry{Event: audit.Panic, NS: j.NS, Job: j.ID, Outcome: audit.Failed})
 				s.Store.Update(j.ID, jobs.Failed, "internal error")
 			}
 		}()
 		err := s.Helper.Run(ctx, j, func(st jobs.State, reason string) { s.Store.Update(j.ID, st, reason) })
 		if err != nil {
-			s.Log.Info("job failed", "ns", j.NS, "job", j.ID, "detail", err.Error())
+			audit.Log(s.Log, audit.Entry{Event: audit.Job, NS: j.NS, Job: j.ID, SHA256: j.Request.SHA256, Outcome: audit.Failed, Detail: err.Error()})
 			s.Store.Update(j.ID, jobs.Failed, "deployment failed")
 			return
 		}
@@ -211,6 +212,6 @@ func (s *Server) start(j jobs.Job) {
 			s.Store.Update(j.ID, jobs.Failed, "no result")
 			return
 		}
-		s.Log.Info("job done", "ns", j.NS, "job", j.ID)
+		audit.Log(s.Log, audit.Entry{Event: audit.Job, NS: j.NS, Job: j.ID, SHA256: j.Request.SHA256, Outcome: audit.OK})
 	}()
 }
