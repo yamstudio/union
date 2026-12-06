@@ -139,7 +139,7 @@ resource "azurerm_virtual_machine_data_disk_attachment" "data" {
 
 # Entra-only: no account keys, no shared access signatures, no public blobs.
 resource "azurerm_storage_account" "main" {
-  name                            = "${var.name}storage"
+  name                            = "${var.name}stg"
   location                        = azurerm_resource_group.main.location
   resource_group_name             = azurerm_resource_group.main.name
   account_tier                    = "Standard"
