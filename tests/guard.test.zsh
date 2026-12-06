@@ -73,6 +73,11 @@ fresh_repo; stage a.md "mail me@private.test";   check fail "email"
 fresh_repo; stage a.md "mail noreply@anthropic.com or a@example.org"; check pass "allowed emails"
 fresh_repo; stage a.md "ip 20.30.40.50";         check fail "public ip"
 fresh_repo; stage a.md "ip 127.0.0.1 10.0.0.4 169.254.169.254 203.0.113.9"; check pass "allowed ips"
+fresh_repo; stage a.md "deny 172.16.0.0 172.31.1.1 100.64.0.0 100.127.255.255 169.254.0.0 168.63.129.16"; check pass "reserved ranges and the wire server"
+fresh_repo; stage a.md "host 172.32.0.1";    check fail "just outside 172.16/12"
+fresh_repo; stage a.md "host 100.128.0.1";   check fail "just outside 100.64/10"
+fresh_repo; stage a.md "host 168.63.129.17"; check fail "next to the wire server"
+fresh_repo; stage a.md "host 8.8.8.8";       check fail "a public address"
 
 # private-terms list
 local terms=$(mktemp); dirs+=( $terms )

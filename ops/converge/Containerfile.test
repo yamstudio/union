@@ -1,0 +1,6 @@
+# Throwaway image for test-container.zsh: Debian stable with systemd as PID 1, like the VM. converge.sh installs everything else.
+FROM docker.io/library/debian:stable
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      systemd systemd-sysv dbus dbus-user-session ca-certificates iproute2 socat util-linux > /dev/null && apt-get clean
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

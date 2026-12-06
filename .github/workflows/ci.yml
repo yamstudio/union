@@ -40,3 +40,16 @@ jobs:
         run: scripts/check-no-data.zsh -a
       - name: Shell tests
         run: scripts/test.zsh
+
+  # Deploy service: vet and tests (token-forgery and request-validation suites). Not yet a required check.
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: deploy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - run: go vet ./...
+      - run: test -z "$(gofmt -l .)"
+      - run: go test -race -count=1 ./...
