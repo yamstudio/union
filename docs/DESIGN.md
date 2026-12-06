@@ -217,10 +217,12 @@ One host name (`deploy.example.com`), one prefix `/v1`. Everything denied by def
 
 | Verb | Request | Effect |
 |---|---|---|
-| `POST /v1/deployments` | `{ blob, sha256, env?, restore? }` (JSON, small body cap) | Validates, queues a deployment for the caller's namespace. Returns an id (202) |
+| `POST /v1/deployments` | `{ blob, sha256, env? }` (JSON, small body cap) | Validates, queues a deployment for the caller's namespace. Returns an id (202) |
 | `GET /v1/deployments/{id}` | | State: `queued, loading, migrating, starting, healthy, failed, rolled-back`, a short generic reason. Only the namespace that owns it can read it |
 | `POST /v1/deployments/{id}/rollback` or `{ rollback: true }` | | Starts the previous good image (still on the host), restores the last-good env. Does not undo migrations |
 | `GET /healthz` | | Public: `200` or `503`, empty body, no tenant data |
+
+There is no request to restore a database: a bad migration is undone by the owner from the pre-migration dump (section 7.5), never over the internet. Unknown fields are refused.
 
 The caller never supplies a namespace, a command, a path outside its own blob prefix, a user name or a port. `blob` must start with `<oid>/` where `oid` is the token's object id, and `sha256` is a 64-hex string.
 
@@ -450,7 +452,6 @@ Tasks first (empty database), budget second (data), one at a time.
 
 | # | Item | Notes |
 |---|---|---|
-| W2 | The `restore` request field | Parsed and validated but not used. Implement it or remove it from the contract in 7.1 |
 | W3 | Resource governance (5.4, S6) | Prune old images in a user's store (keep current and previous), a per-user storage cap, a cap on namespaces and on disk per namespace |
 | W4 | Fuzzing | D8 promises it: fuzz targets for the request parser, the archive scan, the config parser and the helper's line reader, run in CI |
 | W5 | Mutation checks | Not yet run on `host`, `ipc`, `config` and `health` |

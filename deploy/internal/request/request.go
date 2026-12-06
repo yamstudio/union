@@ -38,10 +38,9 @@ var reservedLabels = map[string]bool{"deploy": true, "www": true, "health": true
 
 // Deployment is a validated create request.
 type Deployment struct {
-	Blob    string            `json:"blob"`
-	SHA256  string            `json:"sha256"`
-	Env     map[string]string `json:"env"`
-	Restore bool              `json:"restore"`
+	Blob   string            `json:"blob"`
+	SHA256 string            `json:"sha256"`
+	Env    map[string]string `json:"env"`
 }
 
 // ErrInvalid is returned for every malformed request; the detail is for the operator log.

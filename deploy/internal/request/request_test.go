@@ -15,7 +15,7 @@ func body(blob, sha, extra string) string {
 }
 
 func TestAccepts(t *testing.T) {
-	d, err := ParseDeployment(strings.NewReader(body(oid+"/v1.2.3-"+sum+".tar.gz", sum, `,"env":{"APP_TENANT":"x y","ASPNETCORE_ENVIRONMENT":"Production"},"restore":false`)), oid)
+	d, err := ParseDeployment(strings.NewReader(body(oid+"/v1.2.3-"+sum+".tar.gz", sum, `,"env":{"APP_TENANT":"x y","ASPNETCORE_ENVIRONMENT":"Production"}`)), oid)
 	if err != nil || d.Blob == "" || len(d.Env) != 2 {
 		t.Fatalf("%v %+v", err, d)
 	}
@@ -40,6 +40,7 @@ func TestRefuses(t *testing.T) {
 		"non-hex sha":                body(good, strings.Repeat("g", 64), ""),
 		"unknown field namespace":    body(good, sum, `,"namespace":"x"`),
 		"unknown field command":      body(good, sum, `,"command":"rm -rf /"`),
+		"unknown field restore":      body(good, sum, `,"restore":true`),
 		"env key outside allow-list": body(good, sum, `,"env":{"PATH":"/x"}`),
 		"env lowercase key":          body(good, sum, `,"env":{"app_x":"1"}`),
 		"env reserved socket":        body(good, sum, `,"env":{"APP_SOCKET":"/x"}`),
