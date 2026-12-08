@@ -1,6 +1,7 @@
 version: 2
 
 # Weekly update PRs for GitHub Actions (pinned to commit SHAs with the version in a trailing comment).
+# The Go toolchain (deploy/go.mod) is moved by hand; .github/workflows/vuln.yml reports when that is due for security.
 updates:
   - package-ecosystem: github-actions
     directory: /

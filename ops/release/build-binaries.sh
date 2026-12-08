@@ -17,6 +17,10 @@ out=$1
 mkdir -p "$out"
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root/deploy"
+# Exactly the toolchain go.mod names, whatever Go this machine has: the binaries' sha256 values depend on it.
+toolchain=$(sed -n 's/^toolchain //p' go.mod)
+[[ $toolchain =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "go.mod names no exact toolchain" >&2; exit 1; }
+export GOTOOLCHAIN=$toolchain
 for b in union-deploy-api union-deploy-helper union-healthd; do
   # No cgo, no build id, no VCS stamp, no local paths: the same source builds the same bytes anywhere.
   CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$out/$b" "./cmd/$b"
