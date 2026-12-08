@@ -37,8 +37,9 @@ podman build -q -t $child -f $here/Containerfile.child $here > /dev/null
 podman save -o $tmp/child.tar $child
 # The deploy harness and the fake app, as static binaries (Go runs in a container: it is not installed on the dev host).
 mkdir -p $tmp/bin $tmp/appctx $tmp/blobs
+gover=$(sed -n 's/^toolchain go//p' ${here:h:h}/deploy/go.mod)
 podman run --rm -v ${here:h:h}/deploy:/src:ro,Z -v $tmp/bin:/out:Z -e CGO_ENABLED=0 -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod -w /src \
-  docker.io/library/golang:1.25 sh -c 'for c in e2estub e2eapp union-deploy-api union-deploy-helper union-healthd; do go build -o /out/$c ./cmd/$c || exit 1; done' > /dev/null
+  docker.io/library/golang:$gover sh -c 'for c in e2estub e2eapp union-deploy-api union-deploy-helper union-healthd; do go build -o /out/$c ./cmd/$c || exit 1; done' > /dev/null
 typeset -A binsha
 for b in union-deploy-api union-deploy-helper union-healthd; do binsha[$b]=$(sha256sum $tmp/bin/$b | cut -d' ' -f1); done
 cp $tmp/bin/e2eapp $tmp/appctx/e2eapp

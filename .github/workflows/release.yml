@@ -36,6 +36,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: deploy/go.mod
+          cache: false
       - name: Build the arm64 binaries
         run: |
           ops/release/build-binaries.sh -a arm64 "$RUNNER_TEMP/bin" | tee "$RUNNER_TEMP/converge.env"

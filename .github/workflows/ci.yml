@@ -50,7 +50,15 @@ jobs:
         working-directory: deploy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: deploy/go.mod
+          cache: false
       - run: go vet ./...
+      # Fails on a known vulnerability this code reaches, in the standard library or a dependency. The fix is a newer toolchain or
+      # module in go.mod, then a release.
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - run: test -z "$(gofmt -l .)"
       - run: go test -race -count=1 ./...
       # D8: the parsers that face the network or an untrusted archive are fuzzed on every change (a short run; the seed corpus and the
