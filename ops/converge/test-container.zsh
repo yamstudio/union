@@ -411,5 +411,67 @@ bundle_dep > $tmp/run4.txt 2>&1 && rc=0 || rc=$?
 check "a second run after all this still changes nothing" "[[ $rc == 0 ]] && grep -q \"converge: 0 change\" $tmp/run4.txt"
 if (( rc )) || ! grep -q "converge: 0 change" $tmp/run4.txt; then grep -E "changed|FAIL|converge" $tmp/run4.txt >&2; fi
 
+# ---- The data disk --------------------------------------------------------------------------------------------------------------
+# A rootless container cannot mount ext4: a plain file is formatted and inspected with the real tools, a tmpfs stands in for the
+# filesystem, and the bind mounts, fstab entries and unit guards are real. Not proven here: a real block device and a reboot.
+disk=/var/tmp/data.img
+manager=user@$(sh 'id -u e2eapp').service  # the app's user manager
+dd_env=(-e UNION_DATA_DEVICE=$disk -e UNION_TEST_DATA_TMPFS=1)
+dd_run() { podman exec $depenv $dd_env "$@" $name bash /ops/bundle.sh }
+paths='/var/lib/postgresql /var/lib/union /srv/apps /etc/union/tls'
+mounted_all="for p in $paths; do mountpoint -q \$p || exit 1; done"
+none_mounted="for p in $paths; do mountpoint -q \$p && exit 1; done; true"
+row() { sh 'runuser -u e2eapp -- psql -At -h /var/run/postgresql -d e2eapp -c "select string_agg(x::text, \$\$,\$\$ order by x) from keepme"' }
+served() { sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version' }
+
+sh "truncate -s 64M $disk && mkfs.ext4 -q -L other $disk" > /dev/null
+before=$(sh "sha256sum $disk")
+check "a disk with someone else's filesystem is refused, even with init" "! dd_run -e UNION_DATA_INIT=1 > $tmp/dd0.txt 2>&1 && grep -q 'refusing to touch' $tmp/dd0.txt"
+check "the refused disk is byte for byte unchanged" "[[ \"\$(sh 'sha256sum $disk')\" == '$before' ]] && sh '$none_mounted'"
+
+sh "rm $disk && truncate -s 64M $disk" > /dev/null
+check "a blank disk without init is left alone and verify says so" "! dd_run > $tmp/dd1.txt 2>&1 && grep -q 'blank and unused' $tmp/dd1.txt && grep -q 'FAIL: /var/lib/postgresql is on the data disk' $tmp/dd1.txt && ! sh 'blkid -p $disk' && sh '$none_mounted'"
+check "the host keeps running meanwhile" "sh 'systemctl is-active --quiet postgresql union-deploy-helper'"
+
+version_before=$(served) row_before=$(row)
+key_before=$(sh 'sha256sum < /etc/union/tls/origin.key')
+dd_run -e UNION_DATA_INIT=1 > $tmp/dd2.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -20 $tmp/dd2.txt >&2; fi
+check "init formats the blank disk, moves the data and passes verify" "[[ $rc == 0 ]] && grep -q 'formatted the blank data disk' $tmp/dd2.txt && ! grep -q FAIL $tmp/dd2.txt && sh '$mounted_all'"
+check "the database content is there" "[[ -n '$row_before' && \"\$(row)\" == '$row_before' ]]"
+sleep 5
+check "the app serves the same version again" "[[ -n '$version_before' && \"\$(served)\" == '$version_before' ]]"
+check "ownership and the origin key survived" "[[ \"\$(sh 'stat -c %u /srv/apps/e2eapp/migrated-v1')\" == 20000 && \"\$(sh 'sha256sum < /etc/union/tls/origin.key')\" == '$key_before' ]]"
+check "the originals are still on the OS disk, beneath the mounts" "sh 'mkdir -p /mnt/under && mount --bind / /mnt/under && test -s /mnt/under/etc/union/tls/origin.key && test -e /mnt/under/srv/apps/e2eapp/migrated-v1; rc=\$?; umount /mnt/under; exit \$rc'"
+check "a second run changes nothing, with or without init" "dd_run > $tmp/dd3.txt 2>&1 && grep -q 'converge: 0 change' $tmp/dd3.txt && dd_run -e UNION_DATA_INIT=1 > $tmp/dd4.txt 2>&1 && grep -q 'converge: 0 change' $tmp/dd4.txt"
+
+# Dropped mounts come back with the services that need them. With no way to mount, nothing that writes may start. A rerun then adopts
+# the disk without copying over it.
+sh 'runuser -u e2eapp -- psql -q -h /var/run/postgresql -d e2eapp -c "insert into keepme values (43)"' > /dev/null
+row_after=$(row)
+# The sleep lets systemd notice the unmounts: it reads the mount table asynchronously.
+unmount_all="systemctl stop union-healthd.timer union-backup.timer union-deploy-api union-deploy-helper $manager 'postgresql@*' postgresql nginx
+    for p in $paths; do umount \$p || exit 1; done; sleep 3"
+start_all="systemctl start postgresql union-deploy-helper nginx $manager; sleep 5"
+sh "$unmount_all" > /dev/null
+sh "$start_all" > /dev/null 2>&1 || true
+check "dropped mounts come back when the services start" "sh '$mounted_all' && sh 'runuser -u postgres -- pg_isready -q' && sh 'systemctl is-active --quiet nginx union-deploy-helper'"
+
+sh "$unmount_all
+    sed -i '/^# union-data begin\$/,/^# union-data end\$/d' /etc/fstab; systemctl daemon-reload" > /dev/null
+sh "$start_all" > /dev/null 2>&1 || true
+check "without the mounts Postgres does not start" "! sh 'runuser -u postgres -- pg_isready -q'"
+check "without the mounts the helper does not start" "! sh 'systemctl is-active --quiet union-deploy-helper'"
+check "without the mounts nginx does not start" "! sh 'systemctl is-active --quiet nginx'"
+check "without the mounts the app unit does not start" "! asuser e2eapp systemctl --user is-active union-e2eapp.service"
+check "verify fails without the mounts" "! dd_run verify > $tmp/dd5.txt 2>&1"
+sh "systemctl stop $manager" > /dev/null
+dd_run > $tmp/dd6.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -20 $tmp/dd6.txt >&2; fi
+check "a rerun without init adopts the disk and copies nothing" "[[ $rc == 0 ]] && ! grep -q 'copied ' $tmp/dd6.txt && sh '$mounted_all'"
+check "what was written after the move is still there" "[[ '$row_after' == *43* && \"\$(row)\" == '$row_after' ]]"
+check "the edge runs again" "sh 'systemctl is-active --quiet nginx'"
+check "a host that expects its disk refuses to run without one" "! dd_run -e UNION_DATA_DEVICE=none > $tmp/dd7.txt 2>&1 && grep -q 'expects a data disk' $tmp/dd7.txt"
+
 print -- ${${fail:#0}:+"SOME CHECKS FAILED"}
 exit $fail
