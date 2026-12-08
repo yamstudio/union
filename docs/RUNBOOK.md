@@ -42,7 +42,8 @@ Converge reaches the VM through Azure run-command with the owner's own login; th
 1. Build the bundle: `ops/converge/build-bundle.zsh <out>`.
 2. Prepend a private header (in `~/.config/union/run/`, mode 600) that exports, one per line: `UNION_EDGE_LABEL_DOMAIN=<domain>`, `UNION_EDGE_BLOB_URL=<the edge container URL>`, `UNION_DEPLOY_TENANT=<tenant id>`, `UNION_DEPLOY_AUDIENCE_URI=api://<name>`, `UNION_DEPLOY_AUDIENCE_ID=<API client id>`, `UNION_IMAGES_URL=<the images container URL>` and the three `UNION_DEPLOY_SHA256_*`. The URLs come from the platform outputs, the ids from the identity outputs. Check it with `bash -n`; the script must stay under 256 KB.
 3. Run: `az vm run-command invoke -g <rg> -n <vm> --command-id RunShellScript --scripts @<script>`.
-4. The output is capped and shows only the end. A second run is idempotent: it prints `changed:` lines for anything it did and ends with the `verify` list. Any `FAIL:` line is a real finding.
+4. **Data disk, once.** On the first run that should use it, add `export UNION_DATA_INIT=1` to the header. Converge formats the disk only if it is completely blank, stops Postgres, the apps and the deploy service, copies the data, mounts it and starts them again (a short outage; pick a quiet moment). Then remove the line. Without it a blank disk is left alone and `verify` fails until the disk is in use. The device defaults to Azure's LUN 0 link (`UNION_DATA_DEVICE`). The earlier copies stay on the OS disk, hidden beneath the mounts. Afterwards reboot once and check `verify` and each app.
+5. The output is capped and shows only the end. A second run is idempotent: it prints `changed:` lines for anything it did and ends with the `verify` list. Any `FAIL:` line is a real finding.
 
 The first run on a fresh host installs the firewall first, then packages, users, Postgres, SSH hardening (sshd is disabled; the serial console and run-command are the ways in), the origin key and CSR, and, once the binaries are published, the three deploy services. With no certificate in storage yet, the edge stays stopped and `verify` says so; that is not an error.
 
@@ -89,7 +90,7 @@ Enable the setting before the host starts requiring the certificate (section 8);
 
 ## 9. After a rebuild
 
-Apply platform, then identity, then run the converge script (sections 4 and 8). The data disk keeps the host state; the helper reconciles every namespace at start. The origin key is on the data disk, so the certificate stays valid; if the data disk was lost, section 5 repeats from the CSR. An app not deployed within the image retention period must be deployed again by hand (DESIGN R18).
+Apply platform, then identity, then run the converge script (sections 4 and 8). The data disk keeps the host state: converge adopts a disk that was set up before (no `UNION_DATA_INIT`; it is never copied over), and the helper reconciles every namespace at start. The origin key is on the data disk, so the certificate stays valid; if the data disk was lost, section 5 repeats from the CSR. An app not deployed within the image retention period must be deployed again by hand (DESIGN R18).
 
 ## 10. Cleanup and what is safe to delete
 

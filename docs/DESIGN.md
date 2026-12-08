@@ -90,7 +90,9 @@ Illustrative layout (names are placeholders and not part of any contract):
 | `/run/apps/<ns>/` | namespace user, group `edge` | the app's HTTP unix socket |
 | `/var/lib/postgresql` | postgres | cluster, on the data disk |
 
-The **data disk** is separate from the OS disk: it holds Postgres, `/srv/apps`, `/var/lib/host/state` and the pre-migration dumps. The OS disk is disposable (rebuild from Terraform). This is the whole recovery plan's backbone (section 10).
+The **data disk** is separate from the OS disk: it holds Postgres, `/srv/apps`, the platform state (with the pre-migration dumps) and the origin key. The OS disk is disposable (rebuild from Terraform). This is the whole recovery plan's backbone (section 10).
+
+Converge puts it in use: the disk is mounted at one place and each of those directories is bind-mounted from it over its usual path. It formats only a blank disk and only when told to (`UNION_DATA_INIT=1`), adopts a disk set up earlier without copying over it, and refuses any other disk. Every service that writes there, and every app unit, starts only when its path is a mount point, so a missing disk means services stay down rather than writing to the OS disk. `verify` fails while a present data disk is not in use. The container test covers this with a file-backed disk and a tmpfs in place of the real filesystem; a real block device and a reboot are checked on the host.
 
 ### 3.2 Terraform layers and who applies them
 

@@ -9,6 +9,9 @@
 #   UNION_ORIGIN_CERT_FILE / UNION_CLIENT_CA_FILE  local PEM files (otherwise read from UNION_EDGE_BLOB_URL)
 #   UNION_EDGE_BLOB_URL      https URL of the platform storage prefix holding origin.pem and client-ca.pem (read with the host identity)
 #   UNION_PATCH              apply | dry-run (default apply; dry-run skips the package upgrade, test only)
+#   UNION_DATA_DEVICE        the data disk (default: the Azure LUN 0 link when it exists; "none" for a host without one)
+#   UNION_DATA_INIT          1 once, to format a BLANK data disk and copy the host's data onto it (services stop meanwhile)
+#   UNION_TEST_DATA_TMPFS    1: the data device is a plain file and a tmpfs stands in for its filesystem (test only)
 #   Deploy service (all of the first four enable it; none is a secret, and none is ever committed):
 #   UNION_DEPLOY_TENANT, UNION_DEPLOY_AUDIENCE_URI, UNION_DEPLOY_AUDIENCE_ID, UNION_IMAGES_URL (https URL of the images container)
 #   UNION_DEPLOY_SHA256_API / _HELPER / _HEALTHD   expected sha256 of each binary (required when enabled; checked before install)
@@ -62,6 +65,14 @@ if [[ -n $dep_tenant$dep_aud_uri$dep_aud_id$images_url ]]; then
   done
   deploy_enabled=1
 fi
+data_dev=${UNION_DATA_DEVICE:-}
+data_init=${UNION_DATA_INIT:-0}
+data_test=${UNION_TEST_DATA_TMPFS:-0}
+data_default=/dev/disk/azure/data/by-lun/0
+if [[ -z $data_dev && -e $data_default ]]; then data_dev=$data_default; fi
+[[ -z $data_dev || $data_dev == none || $data_dev =~ ^/[A-Za-z0-9._/-]+$ ]] || die "UNION_DATA_DEVICE must be an absolute path or none"
+[[ $data_init == 0 || $data_init == 1 ]] || die "UNION_DATA_INIT must be 0 or 1"
+if [[ $data_dev == none ]]; then data_dev=; fi
 case $mode in apply | verify | print-edge-config) ;; *) die "usage: converge.sh [apply|verify|print-edge-config]" ;; esac
 
 # --- desired state -----------------------------------------------------------------------------------------------------------
@@ -71,7 +82,7 @@ case $mode in apply | verify | print-edge-config) ;; *) die "usage: converge.sh 
 APP_UID_MIN=20000
 APP_UID_MAX=29999
 WIRE_SERVER=168.63.129.16   # Azure platform address: DNS, guest agent. The metadata address is in the denied set (link-local).
-PACKAGES=(nftables nginx openssl postgresql unattended-upgrades podman uidmap passt dbus-user-session ca-certificates curl)
+PACKAGES=(nftables nginx openssl postgresql unattended-upgrades podman uidmap passt dbus-user-session ca-certificates curl e2fsprogs)
 
 nft_rules() {
   cat <<NFT
@@ -208,6 +219,190 @@ write_file() { # write_file <path> <mode> <owner:group>   (content on stdin)
   changed "$path"
 }
 
+# --- the data disk: everything that must outlive the OS disk -----------------------------------------------------------------
+# The disk is mounted at data_mnt and each directory below is bind-mounted from it over its usual path. Guard drop-ins keep every
+# service that writes there from starting unless the path is a mount point, so nothing is ever written to the OS disk by mistake.
+data_mnt=/var/lib/union-data
+data_flag=/etc/union/data-disk              # on the OS disk: this host expects its data disk
+data_ready=$data_mnt/.union-data-ready      # on the data disk: it holds a complete copy and is the source of truth
+data_label=union-data
+data_map=(/var/lib/postgresql:postgresql /var/lib/union:union /srv/apps:apps "$tls:tls")
+
+data_disk_state() { # absent | blank | ours | foreign
+  local out rc=0
+  if [[ ! -e $data_dev ]]; then echo absent; return; fi
+  if [[ ! -b $data_dev && ! ($data_test == 1 && -f $data_dev) ]]; then echo foreign; return; fi
+  out=$(blkid -p -o export "$data_dev" 2>/dev/null) || rc=$?
+  if ((rc == 2)) && [[ -z $out ]]; then
+    # no signature at all; a real disk must also have no partitions or holders
+    if [[ -b $data_dev && $(lsblk -nro NAME "$data_dev" | wc -l) != 1 ]]; then echo foreign; else echo blank; fi
+  elif ((rc == 0)) && grep -qx 'TYPE=ext4' <<<"$out" && grep -qx "LABEL=$data_label" <<<"$out"; then
+    echo ours
+  else
+    echo foreign
+  fi
+}
+
+data_bound() { # data_bound <path> <name>: the path is a mount of that directory of the data disk
+  mountpoint -q "$data_mnt" && mountpoint -q "$1" && [[ $(stat -c '%d:%i' "$1") == "$(stat -c '%d:%i' "$data_mnt/$2")" ]]
+}
+
+data_in_use() {
+  local m
+  for m in "${data_map[@]}"; do data_bound "${m%:*}" "${m##*:}" || return 1; done
+}
+
+data_guard() { # data_guard <drop-in directory> <path...>
+  local dir=$1 p; shift
+  install -d -m 0755 -o root -g root "$dir"
+  write_file "$dir/union-data.conf" 0644 root:root < <(
+    printf '# managed by union converge\n[Unit]\nRequiresMountsFor=%s\n' "$*"
+    for p in "$@"; do printf 'ConditionPathIsMountPoint=%s\n' "$p"; done
+  )
+}
+
+data_guards() {
+  local sys=/etc/systemd/system
+  wrote=0
+  write_file "$data_flag" 0644 root:root <<<"$data_dev"
+  data_guard "$sys/postgresql@.service.d" /var/lib/postgresql
+  data_guard "$sys/nginx.service.d" "$tls"
+  data_guard "$sys/union-deploy-helper.service.d" /var/lib/union /srv/apps /var/lib/postgresql
+  data_guard "$sys/union-deploy-api.service.d" /var/lib/union
+  data_guard "$sys/union-healthd.service.d" /var/lib/union
+  data_guard "$sys/union-backup.service.d" /var/lib/union /var/lib/postgresql
+  # App units are user units named union-<label>; their managers may not require system mounts, so they only check.
+  install -d -m 0755 -o root -g root /etc/systemd/user/union-.service.d
+  write_file /etc/systemd/user/union-.service.d/union-data.conf 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+ConditionPathIsMountPoint=/srv/apps
+UNIT
+  # nofail mounts are not ordered before boot targets, so the user managers wait for them here (ordering only).
+  install -d -m 0755 -o root -g root "$sys/user@.service.d"
+  write_file "$sys/user@.service.d/union-data.conf" 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+After=srv-apps.mount var-lib-postgresql.mount
+UNIT
+  if ((wrote)); then systemctl daemon-reload; fi
+}
+
+data_fstab() {
+  local source m
+  if [[ $data_test == 1 ]]; then
+    source="union-test $data_mnt tmpfs nofail 0 0"
+  else
+    source="UUID=$(blkid -p -s UUID -o value "$data_dev") $data_mnt ext4 defaults,nofail,discard,x-systemd.device-timeout=30s 0 2"
+  fi
+  wrote=0
+  write_file /etc/fstab 0644 root:root < <(
+    if [[ -f /etc/fstab ]]; then sed '/^# union-data begin$/,/^# union-data end$/d' /etc/fstab; fi
+    printf '# union-data begin\n%s\n' "$source"
+    for m in "${data_map[@]}"; do
+      printf '%s %s none bind,nofail,x-systemd.requires-mounts-for=%s 0 0\n' "$data_mnt/${m##*:}" "${m%:*}" "$data_mnt"
+    done
+    printf '# union-data end\n'
+  )
+  if ((wrote)); then systemctl daemon-reload; fi
+}
+
+data_app_uids() { # the namespace uids this host knows
+  local f
+  for f in /var/lib/union/uids/*; do
+    if [[ -f $f ]]; then cat "$f"; fi
+  done
+}
+
+data_stop_writers() {
+  local u uid
+  for u in union-healthd.timer union-backup.timer union-healthd.service union-backup.service union-deploy-api.service union-deploy-helper.service; do
+    if systemctl is-active --quiet "$u"; then systemctl stop "$u"; fi
+  done
+  for uid in $(data_app_uids); do systemctl stop "user@$uid.service"; done
+  systemctl stop 'postgresql@*.service' postgresql.service
+  for _ in $(seq 1 30); do
+    runuser -u postgres -- pg_isready -q || return 0
+    sleep 1
+  done
+  die "postgresql did not stop"
+}
+
+data_start_writers() {
+  local u uid
+  systemctl start postgresql.service
+  for uid in $(data_app_uids); do
+    if getent passwd "$uid" >/dev/null; then systemctl start "user@$uid.service"; fi
+  done
+  for u in union-deploy-helper.service union-deploy-api.service union-healthd.timer union-backup.timer; do
+    if systemctl is-enabled --quiet "$u" 2>/dev/null; then systemctl start "$u"; fi
+  done
+}
+
+data_listing() { (cd "$1" && find . -printf '%P|%y|%U|%G|%m|%l\n' | LC_ALL=C sort); }
+
+data_copy() { # the disk holds nothing of value yet: no ready marker
+  local m src dst
+  for m in "${data_map[@]}"; do
+    src=${m%:*}; dst=$data_mnt/${m##*:}
+    ! mountpoint -q "$src" || die "$src is already a mount point; refusing to copy from it"
+    rm -rf --one-file-system "$dst"
+    cp -a "$src" "$dst"
+    diff -r --no-dereference -q "$src" "$dst" >/dev/null || die "the copy of $src differs in content"
+    [[ $(data_listing "$src") == "$(data_listing "$dst")" ]] || die "the copy of $src differs in ownership or mode"
+    changed "copied $src to the data disk"
+  done
+  sync
+  date -u +%FT%TZ >"$data_ready"
+  sync
+}
+
+data_disk() {
+  local state m src name
+  if [[ -z $data_dev ]]; then
+    [[ ! -f $data_flag ]] || die "this host expects a data disk, but none is configured or present"
+    return 0
+  fi
+  install -d -m 0700 -o root -g root "$tls"
+  if data_in_use; then data_guards; data_fstab; return 0; fi
+  state=$(data_disk_state)
+  case $state in
+    absent)  die "the data disk $data_dev is not there" ;;
+    foreign) die "refusing to touch $data_dev: it is neither blank nor a union data disk" ;;
+    blank)
+      if [[ $data_init != 1 ]]; then
+        [[ ! -f $data_flag ]] || die "this host expects its data, but the disk is blank"
+        log "info: the data disk is blank and unused (run once with UNION_DATA_INIT=1)"
+        return 0
+      fi
+      mkfs.ext4 -q -L "$data_label" "$data_dev"
+      changed "formatted the blank data disk" ;;
+  esac
+  install -d -m 0755 -o root -g root "$data_mnt"
+  if ! mountpoint -q "$data_mnt"; then
+    if [[ $data_test == 1 ]]; then mount -t tmpfs union-test "$data_mnt"; else mount "$data_dev" "$data_mnt"; fi
+  fi
+  [[ -f $data_ready || $data_init == 1 ]] || die "the data disk holds no complete copy (an interrupted run?): run once with UNION_DATA_INIT=1"
+
+  data_guards          # first: from here on nothing starts on the OS disk's copy, even if this run is interrupted
+  data_stop_writers
+  if [[ -f $data_ready ]]; then
+    # A disk from an earlier host: it is the truth. This host's postgres user may have another uid.
+    pgver=$(find /etc/postgresql -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -n | tail -1)
+    [[ -d $data_mnt/postgresql/$pgver/main ]] || die "the data disk has no Postgres $pgver cluster"
+    chown -R postgres:postgres "$data_mnt/postgresql"
+  else
+    data_copy
+  fi
+  data_fstab
+  for m in "${data_map[@]}"; do
+    src=${m%:*}; name=${m##*:}
+    if ! data_bound "$src" "$name"; then mount --bind "$data_mnt/$name" "$src"; changed "$src is on the data disk"; fi
+  done
+  data_in_use || die "the data disk mounts are not in place"
+  data_start_writers
+}
+
 [[ $EUID -eq 0 ]] || die "run as root"
 # shellcheck disable=SC1091
 if [[ -r /etc/os-release ]]; then . /etc/os-release; fi
@@ -263,6 +458,9 @@ if [[ $mode == apply ]]; then
   install -d -m 0755 -o root -g root /opt/union /etc/union /var/lib/union
   install -d -m 0700 -o root -g root /var/lib/union/state
   install -d -m 0755 -o root -g root /srv/apps
+
+  # --- data disk: before anything below writes data (Postgres settings, the origin key, the deploy state) ----------------------
+  data_disk
 
   # --- postgres: unix socket only, one generic peer rule ----------------------------------------------------------------------
   pgver=$(find /etc/postgresql -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -n | tail -1)
@@ -659,6 +857,11 @@ if ((deploy_enabled)); then
   expect "the parser listens on loopback only" bash -c '! ss -ltnH | awk "{print \$4}" | grep -E ":8480\$" | grep -vqE "^(127\.0\.0\.1):"'
 fi
 expect "postgresql active" systemctl is-active --quiet postgresql
+if [[ -n $data_dev || -f $data_flag ]]; then
+  for m in "${data_map[@]}"; do
+    expect "${m%:*} is on the data disk (if never set up: run once with UNION_DATA_INIT=1)" data_bound "${m%:*}" "${m##*:}"
+  done
+fi
 expect "automatic reboot policy set" grep -q 'Automatic-Reboot "true"' /etc/apt/apt.conf.d/52union-unattended
 if [[ -f /var/run/reboot-required ]]; then log "info: a reboot is required (the night window handles it)"; fi
 
