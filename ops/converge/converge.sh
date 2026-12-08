@@ -82,6 +82,7 @@ case $mode in apply | verify | print-edge-config) ;; *) die "usage: converge.sh 
 APP_UID_MIN=20000
 APP_UID_MAX=29999
 WIRE_SERVER=168.63.129.16   # Azure platform address: DNS, guest agent. The metadata address is in the denied set (link-local).
+METADATA=169.254.169.254    # Azure instance metadata, including the managed identity's token endpoint.
 PACKAGES=(nftables nginx openssl postgresql unattended-upgrades podman uidmap passt dbus-user-session ca-certificates curl e2fsprogs)
 
 nft_rules() {
@@ -119,6 +120,8 @@ table inet union {
     meta skuid >= $APP_UID_MIN meta skuid <= $APP_UID_MAX ip daddr $WIRE_SERVER counter drop
     meta skuid >= $APP_UID_MIN meta skuid <= $APP_UID_MAX ip daddr @denied_v4 counter drop
     meta skuid >= $APP_UID_MIN meta skuid <= $APP_UID_MAX ip6 daddr @denied_v6 counter drop
+    # The instance metadata service hands out the host identity's tokens: root's alone (converge, the helper, the platform agent).
+    meta skuid != 0 ip daddr $METADATA counter drop
   }
 }
 NFT
@@ -831,6 +834,7 @@ expect "input policy is drop" grep -q 'policy drop' <<<"$rules"
 expect "only 443 is open" bash -c '! nft list chain inet union input | grep -E "dport" | grep -vE "dport (443|68)"'
 expect "inbound tcp is 443 only" bash -c '[[ $(nft list chain inet union input | grep -c "tcp dport") == 1 ]]' 
 expect "metadata and link-local denied to app uids" grep -q '169.254.0.0/16' <<<"$rules"
+expect "metadata is for root only" grep -qE "skuid != 0 ip daddr $METADATA counter packets [0-9]+ bytes [0-9]+ drop" <<<"$rules"
 expect "pg_hba has only the generic peer rules" bash -c '[[ $(grep -vcE "^\s*(#|\$)" "$1") == 2 ]] && ! grep -qE "^host" "$1"' _ "$hba"
 # Loopback listeners (the deploy parser, the resolver stub, which ss prints with an interface suffix such as 127.0.0.53%lo) are local to
 # the host and unreachable for app uids; anything else besides 443 is a failure.
@@ -853,6 +857,7 @@ if ((deploy_enabled)); then
   for u in union-deploy-helper union-deploy-api; do expect "$u active" systemctl is-active --quiet "$u"; done
   expect "healthd timer active" systemctl is-active --quiet union-healthd.timer
   expect "the helper socket is root-owned, group union-deploy, mode 660" bash -c '[[ $(stat -c "%U:%G:%a" /run/union/helper.sock) == root:union-deploy:660 ]]'
+  expect "the parser is not in the edge group" bash -c '! grep -E "^(Gid|Groups):" /proc/"$(pgrep -o -u union-deploy union-deploy)"/status | grep -qwF "$(getent group union-edge | cut -d: -f3)"'
   expect "the parser does not run as root" bash -c '[[ $(ps -o user:32= -C union-deploy-api) == union-deploy ]]'
   expect "the parser listens on loopback only" bash -c '! ss -ltnH | awk "{print \$4}" | grep -E ":8480\$" | grep -vqE "^(127\.0\.0\.1):"'
 fi
