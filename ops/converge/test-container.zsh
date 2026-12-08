@@ -120,6 +120,7 @@ sh 'useradd -m -u 20001 -s /bin/bash s1app; useradd -m -u 20002 -s /bin/bash s1o
     systemd-run -q --unit=ldns socat TCP-LISTEN:53,bind=168.63.129.16,fork,reuseaddr SYSTEM:"echo dns"; systemd-run -q --unit=lmeta socat TCP-LISTEN:8081,bind=169.254.169.254,fork,reuseaddr SYSTEM:"echo meta"; sleep 1' > /dev/null
 check "root can reach the stand-in metadata address (control)" "sh 'socat -T2 - TCP:169.254.169.254:8081,connect-timeout=2 < /dev/null | grep -q meta'"
 check "an app uid cannot reach the metadata address" "! sh 'runuser -u s1app -- socat -T2 - TCP:169.254.169.254:8081,connect-timeout=2 < /dev/null | grep -q meta'"
+check "a system user outside the app range cannot reach the metadata address" "! sh 'runuser -u nobody -- socat -T2 - TCP:169.254.169.254:8081,connect-timeout=2 < /dev/null | grep -q meta'"
 check "root can reach the stand-in wire server (control)" "sh 'socat -T2 - TCP:168.63.129.16:8082,connect-timeout=2 < /dev/null | grep -q wire'"
 check "an app uid cannot reach the wire server's other ports" "! sh 'runuser -u s1app -- socat -T2 - TCP:168.63.129.16:8082,connect-timeout=2 < /dev/null | grep -q wire'"
 check "an app uid can still use the wire server's DNS port" "sh 'runuser -u s1app -- socat -T2 - TCP:168.63.129.16:53,connect-timeout=2 < /dev/null | grep -q dns'"
