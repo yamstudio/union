@@ -89,6 +89,11 @@ func (f *fakeSys) HasImage(_ context.Context, l, img string) bool {
 	return f.imgs[l+"/"+img]
 }
 func (f *fakeSys) Logs(_ context.Context, l string) string { f.rec("Logs"); return "app said: boom" }
+func (f *fakeSys) ScratchReady(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fail["ScratchReady"]
+}
 func (f *fakeSys) Active(_ context.Context, l string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -196,7 +201,7 @@ func newRig(t *testing.T) *rig {
 		Cfg: Config{
 			Blob:    &blob.Client{Base: r.srv.URL, Token: func(context.Context) (string, error) { return "t", nil }, MaxBytes: 1 << 20, AllowHTTP: true},
 			WorkDir: t.TempDir(),
-			Memory:  descriptor.Caps{WebMemoryMiB: 256, BatchMemoryMiB: 1024},
+			Caps:    descriptor.Caps{WebMemoryMiB: 256, BatchMemoryMiB: 1024, ScratchGiB: 40},
 			Scan:    descriptor.DefaultLimits,
 		},
 	}
@@ -471,5 +476,45 @@ func TestAFailedStartHandsTheAppOutputToTheJobLog(t *testing.T) {
 	}
 	if strings.Join(got, "|") != "app said: boom" {
 		t.Fatalf("log %v", got)
+	}
+}
+
+func TestScratchIsRefusedWithoutQuotasAndPastTheTotal(t *testing.T) {
+	r := newRig(t)
+	r.h.Cfg.ScratchTotalGiB = 45
+	asking := func(label, gib string) map[string]string {
+		m := labels(label, "none")
+		m["union.scratch"] = gib
+		return m
+	}
+
+	r.sys.fail = map[string]error{"ScratchReady": errors.New("no quotas")}
+	if err, _ := r.run(r.put(t, nsA, asking("web-a", "30"), "v1", "1")); err == nil {
+		t.Fatal("deployed scratch space the host cannot limit")
+	}
+	if strings.Contains(r.sys.names(), "Start:") {
+		t.Fatal("started anyway")
+	}
+
+	r.sys.fail = nil
+	if err, _ := r.run(r.put(t, nsA, asking("web-a", "30"), "v2", "1")); err != nil {
+		t.Fatal(err)
+	}
+	// Its own earlier share does not count against it.
+	if err, _ := r.run(r.put(t, nsA, asking("web-a", "40"), "v3", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if err, _ := r.run(r.put(t, nsB, asking("web-b", "6"), "v4", "1")); !errors.Is(err, ErrLimit) {
+		t.Fatalf("40 + 6 GiB passed a total of 45: %v", err)
+	}
+	if err, _ := r.run(r.put(t, nsB, asking("web-b", "5"), "v5", "1")); err != nil {
+		t.Fatal(err)
+	}
+	// The previous version of web-a asked for 30 and the current one for nothing: a rollback could still bring the 30 back.
+	if err, _ := r.run(r.put(t, nsA, labels("web-a", "none"), "v6", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if err, _ := r.run(r.put(t, nsB, asking("web-b", "10"), "v7", "1")); !errors.Is(err, ErrLimit) {
+		t.Fatalf("the previous version's share was forgotten: %v", err)
 	}
 }

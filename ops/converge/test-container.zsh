@@ -49,10 +49,11 @@ oidA=11111111-1111-4111-8111-111111111111
 oidB=22222222-2222-4222-8222-222222222222
 mkdir -p $tmp/blobs/$oidA $tmp/blobs/$oidB
 typeset -A sha
-for spec in v1:e2eapp v2:e2eapp b1:e2eapp f1:e2efail; do  # version:label
+for spec in v1:e2eapp v2:e2eapp b1:e2eapp s1:e2eapp f1:e2efail; do  # version:label
   v=${spec%%:*}
   extra=()
   if [[ $v == b1 ]]; then extra=(--label union.class=batch --label union.memory=1024 --label union.stop-timeout=60); fi
+  if [[ $v == s1 ]]; then extra=(--label union.scratch=1); fi
   podman build -q --no-cache -t localhost/e2eapp:$v --build-arg VERSION=$v --build-arg LABEL=${spec#*:} $extra -f $here/Containerfile.app $tmp/appctx > /dev/null
   podman save --format docker-archive localhost/e2eapp:$v | gzip -n > $tmp/blob-$v.tar.gz
   sha[$v]=$(sha256sum $tmp/blob-$v.tar.gz | cut -d' ' -f1)
@@ -435,12 +436,24 @@ took=$(( EPOCHSECONDS - started ))
 print -- "stop took ${took}s"
 check "a stop waits for an app that needs 40 s (past the default 30)" "(( took >= 39 && took < 60 )) && sh 'test -e /srv/apps/e2eapp/stopped-cleanly'"
 asuser e2eapp systemctl --user start union-e2eapp.service > /dev/null 2>&1 || true
+sleep 2
+started=$EPOCHSECONDS
 r=$(api rollback a) || true
-print -- "rollback to the web version: $r"
-check "rolling back to the web version is healthy" "[[ '$r' == healthy* ]]"
+took=$(( EPOCHSECONDS - started ))
+print -- "rollback to the web version: $r (${took}s)"
+# At once: the version being replaced needs 40 s to stop, longer than the 30 s the one replacing it asks for.
+check "rolling back to the web version is healthy, and it is the web version that answers" "[[ '$r' == healthy* && \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
+check "the version being replaced got its own stop timeout" "(( took >= 39 ))"
+check "only one container is left" "[[ \"\$(asuser e2eapp podman ps --all --quiet | wc -l)\" == 1 ]]"
 check "the CPU cap went with the class, in the kernel too" "[[ \"\$(sh 'cat /sys/fs/cgroup/user.slice/user-20000.slice/cpu.max')\" == 'max 100000' && \"\$(slice_prop CPUQuotaPerSecUSec)\" == infinity ]]"
 check "so did the batch set membership" "! sh 'nft list set inet union batch_uids | grep -qw 20000' && ! sh 'test -e /etc/union/nft.d/20000.nft'"
 sh 'systemctl stop lsink' > /dev/null || true
+
+# This host's disk has no quotas (the limits themselves need a real ext4 mount, which a rootless container cannot make).
+r=$(api deploy a "$(body s1)") || true
+print -- "scratch deploy without quotas: $r"
+check "an app asking for scratch space is refused where it cannot be limited" "[[ '$r' == failed* ]]"
+check "and the running version is untouched" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
 
 # Nothing secret in the logs: neither tokens nor the storage token.
 sh 'journalctl -u union-deploy-api -u union-deploy-helper -u e2estub --no-pager > /tmp/e2ed.log'
@@ -466,7 +479,7 @@ disk=/var/tmp/data.img
 manager=user@$(sh 'id -u e2eapp').service  # the app's user manager
 dd_env=(-e UNION_DATA_DEVICE=$disk -e UNION_TEST_DATA_TMPFS=1)
 dd_run() { podman exec $depenv $dd_env "$@" $name bash /ops/bundle.sh }
-paths='/var/lib/postgresql /var/lib/union /srv/apps /etc/union/tls'
+paths='/var/lib/postgresql /var/lib/union /srv/apps /srv/scratch /etc/union/tls'
 mounted_all="for p in $paths; do mountpoint -q \$p || exit 1; done"
 none_mounted="for p in $paths; do mountpoint -q \$p && exit 1; done; true"
 row() { sh 'runuser -u e2eapp -- psql -At -h /var/run/postgresql -d e2eapp -c "select string_agg(x::text, \$\$,\$\$ order by x) from keepme"' }
@@ -487,6 +500,8 @@ dd_run -e UNION_DATA_INIT=1 > $tmp/dd2.txt 2>&1 && rc=0 || rc=$?
 if (( rc )); then tail -20 $tmp/dd2.txt >&2; fi
 check "init formats the blank disk, moves the data and passes verify" "[[ $rc == 0 ]] && grep -q 'formatted the blank data disk' $tmp/dd2.txt && ! grep -q FAIL $tmp/dd2.txt && sh '$mounted_all'"
 check "the database content is there" "[[ -n '$row_before' && \"\$(row)\" == '$row_before' ]]"
+features="dumpe2fs -h $disk 2>/dev/null | grep '^Filesystem features:' | grep -qw project"
+check "the new filesystem can limit a directory" "sh \"$features\""
 sleep 5
 check "the app serves the same version again" "[[ -n '$version_before' && \"\$(served)\" == '$version_before' ]]"
 check "ownership and the origin key survived" "[[ \"\$(sh 'stat -c %u /srv/apps/e2eapp/migrated-v1')\" == 20000 && \"\$(sh 'sha256sum < /etc/union/tls/origin.key')\" == '$key_before' ]]"
@@ -519,6 +534,23 @@ if (( rc )); then tail -20 $tmp/dd6.txt >&2; fi
 check "a rerun without init adopts the disk and copies nothing" "[[ $rc == 0 ]] && ! grep -q 'copied ' $tmp/dd6.txt && sh '$mounted_all'"
 check "what was written after the move is still there" "[[ '$row_after' == *43* && \"\$(row)\" == '$row_after' ]]"
 check "the edge runs again" "sh 'systemctl is-active --quiet nginx'"
+# A disk set up by an earlier release: no scratch directory and no quota features. This is the upgrade of a live host.
+# The fstab entry and the unit guard go too, or systemd makes the directory again.
+sh "systemctl stop union-healthd.timer union-backup.timer union-deploy-api union-deploy-helper $manager 'postgresql@*' postgresql nginx
+    umount /srv/scratch && sed -i '\\| /srv/scratch |d' /etc/fstab
+    sed -i 's| /srv/scratch||; /=\\/srv\\/scratch\$/d' /etc/systemd/system/union-deploy-helper.service.d/union-data.conf
+    systemctl daemon-reload; rmdir /var/lib/union-data/scratch && tune2fs -Q ^prjquota -O ^project $disk > /dev/null
+    systemctl start postgresql union-deploy-helper union-deploy-api nginx $manager union-healthd.timer union-backup.timer; sleep 5" > /dev/null
+check "the old-style disk is what the upgrade starts from" "! sh \"$features\" && ! sh 'test -d /var/lib/union-data/scratch'"
+dd_run > $tmp/q1.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -20 $tmp/q1.txt >&2; fi
+check "converge adds the scratch directory and says quotas are off, without turning them on unasked" "[[ $rc == 0 ]] && grep -q 'disk quotas are off' $tmp/q1.txt && grep -q 'changed: /srv/scratch is on the data disk' $tmp/q1.txt && ! sh \"$features\" && sh '$mounted_all'"
+dd_run -e UNION_DATA_QUOTA=1 > $tmp/q2.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -20 $tmp/q2.txt >&2; fi
+check "asked once, it turns quotas on and passes verify" "[[ $rc == 0 ]] && grep -q 'disk quotas turned on' $tmp/q2.txt && ! grep -q FAIL $tmp/q2.txt && sh \"$features\" && sh '$mounted_all'"
+sleep 5
+check "the database, the app and the edge are back" "[[ \"\$(row)\" == '$row_after' && -n \"\$(served)\" ]] && sh 'systemctl is-active --quiet nginx union-deploy-helper union-deploy-api union-healthd.timer'"
+check "asking again changes nothing" "dd_run -e UNION_DATA_QUOTA=1 > $tmp/q3.txt 2>&1 && grep -q 'converge: 0 change' $tmp/q3.txt"
 check "a host that expects its disk refuses to run without one" "! dd_run -e UNION_DATA_DEVICE=none > $tmp/dd7.txt 2>&1 && grep -q 'expects a data disk' $tmp/dd7.txt"
 
 print -- ${${fail:#0}:+"SOME CHECKS FAILED"}

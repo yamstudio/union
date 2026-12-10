@@ -136,7 +136,7 @@ func run() int {
 	if d.Batch() {
 		class = descriptor.ClassBatch
 	}
-	pass("descriptor: label %q, class %s, database %s, memory %d MiB, health %s, stop timeout %d s", d.Label, class, d.Database, d.MemoryMiB, d.HealthPath, d.StopTimeout())
+	pass("descriptor: label %q, class %s, database %s, memory %d MiB, health %s, stop timeout %d s, scratch %d GiB", d.Label, class, d.Database, d.MemoryMiB, d.HealthPath, d.StopTimeout(), d.ScratchGiB)
 	env, err := readEnvFile(*envFile)
 	if err == nil {
 		err = request.ValidEnv(env)
@@ -157,13 +157,14 @@ func run() int {
 	}
 	cfg := host.Defaults("example.com", host.OSExec{})
 	cfg.AppsDir, cfg.RunDir, cfg.PGSocketDir = filepath.Join(tmp, "apps"), filepath.Join(tmp, "run"), filepath.Join(tmp, "pg")
+	cfg.ScratchDir = filepath.Join(tmp, "scratch")
 	cfg.ProbeTimeout = *timeout
 	sys, err := host.New(cfg)
 	if err != nil {
 		failf("%v", err)
 		return 1
 	}
-	for _, p := range []string{filepath.Join(cfg.AppsDir, d.Label), filepath.Join(cfg.RunDir, d.Label), cfg.PGSocketDir} {
+	for _, p := range []string{filepath.Join(cfg.AppsDir, d.Label), filepath.Join(cfg.ScratchDir, d.Label), filepath.Join(cfg.RunDir, d.Label), cfg.PGSocketDir} {
 		if err := os.MkdirAll(p, 0o777); err != nil {
 			failf("%v", err)
 			return 1

@@ -42,6 +42,8 @@ func main() {
 	maxNS := flag.Int("max-namespaces", 16, "most labels the platform will bind")
 	storeCap := flag.Int("store-cap-mib", 3072, "one namespace's image store, counting the incoming archive")
 	dataCap := flag.Int("data-cap-mib", 5120, "one namespace's data directory (checked at deploy time)")
+	maxScratch := flag.Int("max-scratch-gib", descriptor.DefaultCaps.ScratchGiB, "platform cap on one app's scratch space")
+	scratchTotal := flag.Int("scratch-total-gib", 45, "all apps' scratch space together")
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	die := func(msg string, err error) {
@@ -69,6 +71,7 @@ func main() {
 	}
 	hc := host.Defaults(cfg.Domain, host.OSExec{})
 	hc.SubIDBase, hc.SubIDSize, hc.StorageDriver, hc.ProbeTimeout = uint32(*subBase), uint32(*subSize), *driver, *probe
+	hc.DataQuotaMiB = *dataCap
 	sys, err := host.New(hc)
 	if err != nil {
 		die("host layer", err)
@@ -77,8 +80,8 @@ func main() {
 	h := &helper.Helper{
 		Cfg: helper.Config{
 			Blob:    &blob.Client{Base: cfg.ImagesURL, Token: id.Token, MaxBytes: 2 << 30},
-			WorkDir: *work, Memory: descriptor.Caps{WebMemoryMiB: *maxMem, BatchMemoryMiB: *maxBatchMem}, Scan: descriptor.DefaultLimits,
-			MaxNamespaces: *maxNS, StoreCapMiB: *storeCap, DataCapMiB: *dataCap,
+			WorkDir: *work, Caps: descriptor.Caps{WebMemoryMiB: *maxMem, BatchMemoryMiB: *maxBatchMem, ScratchGiB: *maxScratch}, Scan: descriptor.DefaultLimits,
+			MaxNamespaces: *maxNS, StoreCapMiB: *storeCap, DataCapMiB: *dataCap, ScratchTotalGiB: *scratchTotal,
 		},
 		Sys: sys, State: st, Log: log,
 	}
