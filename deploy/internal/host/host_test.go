@@ -112,6 +112,7 @@ func newSys(t *testing.T) (*System, *fakeExec, Config) {
 	cfg.AppsDir, cfg.RunDir, cfg.ConfDir, cfg.UnitDir, cfg.TmpfilesDir = j("srv"), j("run/apps"), j("etc/apps"), j("etc/user"), j("etc/tmpfiles.d")
 	cfg.EdgeDir, cfg.DumpDir, cfg.UIDDir, cfg.PGSocketDir, cfg.HomeRoot, cfg.UserRunRoot = j("edge.d"), j("dumps"), j("uids"), j("pg"), j("home"), j("run/user")
 	cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile = j("passwd"), j("subuid"), j("subgid")
+	cfg.NftDir = j("etc/nft.d")
 	cfg.ProbeTimeout, cfg.StartTimeout = 1500*time.Millisecond, time.Second
 	for _, d := range []string{"etc/tmpfiles.d", "etc/user", "etc/apps", "srv", "run/apps", "edge.d"} {
 		os.MkdirAll(j(d), 0o755)
@@ -1062,5 +1063,105 @@ func TestRestoreRunsAsTheRoleInOneTransactionFromStdin(t *testing.T) {
 	}
 	if s.Restore(context.Background(), "web-a", filepath.Join(t.TempDir(), "missing")) == nil {
 		t.Error("a missing dump was restored")
+	}
+}
+
+func TestBatchClassLimitsAreSetByRootAndRemovedWithTheClass(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
+		t.Fatal(err)
+	}
+	member := filepath.Join(cfg.NftDir, "20000.nft")
+	unit := func() string {
+		b, err := os.ReadFile(s.unitPath("web-a"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	// A web app: no limits file, no firewall change, the unit as it has always been.
+	fx.calls = nil
+	if err := s.Start(ctx, "web-a", image, desc("web-a"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if fx.has("nft ") || fx.has("set-property") {
+		t.Errorf("a web app changed host limits: %v", fx.calls)
+	}
+	if u := unit(); !strings.Contains(u, "TimeoutStopSec=30\n") || strings.Contains(u, "LimitNOFILE") || strings.Contains(u, "oom-score") {
+		t.Errorf("web unit: %s", u)
+	}
+
+	d := desc("web-a")
+	d.Class, d.StopSeconds, d.MemoryMiB = descriptor.ClassBatch, 90, 1024
+	fx.calls = nil
+	if err := s.Start(ctx, "web-a", image, d, nil); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(member); string(b) != "add element inet union batch_uids { 20000 }\n" {
+		t.Errorf("set member file: %q", b)
+	}
+	if !fx.has("systemctl set-property user-20000.slice CPUWeight=50 CPUQuota=100%") || !fx.has("nft add element inet union batch_uids { 20000 }") {
+		t.Errorf("limits not applied: %v", fx.calls)
+	}
+	for _, want := range []string{"TimeoutStopSec=90\n", "LimitNOFILE=16384\n", "--oom-score-adj=500", "--memory=1024m"} {
+		if !strings.Contains(unit(), want) {
+			t.Errorf("batch unit lacks %q: %s", want, unit())
+		}
+	}
+
+	// Back to web (a rollback does this): both go away.
+	fx.calls = nil
+	if err := s.Start(ctx, "web-a", image, desc("web-a"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(member); !os.IsNotExist(err) {
+		t.Errorf("%s is still there", member)
+	}
+	reset := false
+	for _, c := range fx.calls {
+		reset = reset || c == "systemctl set-property user-20000.slice CPUWeight= CPUQuota="
+	}
+	if !reset || !fx.has("nft delete element inet union batch_uids { 20000 }") {
+		t.Errorf("limits not removed: %v", fx.calls)
+	}
+}
+
+func TestAFailedFirewallChangeStopsTheStart(t *testing.T) {
+	s, fx, _ := newSys(t)
+	ctx := context.Background()
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
+		t.Fatal(err)
+	}
+	fx.failOn = func(c Cmd) error {
+		if c.Name == "nft" {
+			return errors.New("no")
+		}
+		return nil
+	}
+	d := desc("web-a")
+	d.Class = descriptor.ClassBatch
+	fx.calls = nil
+	if err := s.Start(ctx, "web-a", image, d, nil); err == nil {
+		t.Fatal("started without its limits")
+	}
+	if fx.has("restart") {
+		t.Error("the service was restarted anyway")
+	}
+}
+
+func TestClassAndStopTimeoutAreCheckedAtTheHost(t *testing.T) {
+	s, _, _ := newSys(t)
+	for name, mut := range map[string]func(*descriptor.Descriptor){
+		"class":         func(d *descriptor.Descriptor) { d.Class = "root" },
+		"stop negative": func(d *descriptor.Descriptor) { d.StopSeconds = -1 },
+		"stop too long": func(d *descriptor.Descriptor) { d.StopSeconds = 91 },
+	} {
+		d := desc("web-a")
+		mut(&d)
+		if _, err := s.ContainerArgs("web-a", image, d, "/etc/x.env"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

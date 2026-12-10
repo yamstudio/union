@@ -10,19 +10,50 @@ import (
 	"testing"
 )
 
+var testCaps = Caps{WebMemoryMiB: 256, BatchMemoryMiB: 1024}
+
 func good() map[string]string {
 	return map[string]string{"union.label": "web-a", "union.database": "postgres", "union.health-path": "/health", "union.memory": "512",
 		"union.migrate": "/app/migrate", "union.public-paths": "/icon.png,/manifest.webmanifest", "org.example.other": "ignored"}
 }
 
 func TestAcceptsAndClamps(t *testing.T) {
-	d, err := FromLabels(good(), 256)
+	d, err := FromLabels(good(), testCaps)
 	if err != nil || d.Label != "web-a" || d.MemoryMiB != 256 || d.Database != "postgres" || len(d.PublicPaths) != 2 || d.Migrate != "/app/migrate" {
 		t.Fatalf("%+v %v", d, err)
 	}
-	d, err = FromLabels(map[string]string{"union.label": "ab", "union.database": "none"}, 256)
+	d, err = FromLabels(map[string]string{"union.label": "ab", "union.database": "none"}, testCaps)
 	if err != nil || d.HealthPath != "/health" || d.MemoryMiB != 256 {
 		t.Fatalf("defaults: %+v %v", d, err)
+	}
+}
+
+func TestClassAndStopTimeout(t *testing.T) {
+	d, err := FromLabels(good(), testCaps)
+	if err != nil || d.Batch() || d.StopTimeout() != DefaultStopSeconds {
+		t.Fatalf("an image without the labels is a web app with the default stop timeout: %+v %v", d, err)
+	}
+	for _, c := range []struct {
+		class, memory, stop string
+		batch               bool
+		wantMem, wantStop   int
+	}{
+		{"web", "1024", "10", false, 256, 10},
+		{"batch", "1024", "90", true, 1024, 90},
+		{"batch", "4096", "600", true, 1024, MaxStopSeconds},
+		{"batch", "64", "31", true, 64, 31},
+	} {
+		l := good()
+		l["union.class"], l["union.memory"], l["union.stop-timeout"] = c.class, c.memory, c.stop
+		d, err := FromLabels(l, testCaps)
+		if err != nil || d.Batch() != c.batch || d.MemoryMiB != c.wantMem || d.StopTimeout() != c.wantStop {
+			t.Errorf("%+v: %+v %v", c, d, err)
+		}
+	}
+	// A batch app that names no memory gets the ordinary default, not the class maximum.
+	d, err = FromLabels(map[string]string{"union.label": "ab", "union.database": "none", "union.class": "batch"}, testCaps)
+	if err != nil || d.MemoryMiB != DefaultMemoryMiB {
+		t.Fatalf("%+v %v", d, err)
 	}
 }
 
@@ -48,6 +79,11 @@ func TestRefuses(t *testing.T) {
 		"memory tiny":          mod("union.memory", "1"),
 		"database other":       mod("union.database", "mysql"),
 		"no database":          mod("union.database", "-"),
+		"class other":          mod("union.class", "privileged"),
+		"class empty":          mod("union.class", ""),
+		"stop timeout zero":    mod("union.stop-timeout", "0"),
+		"stop timeout text":    mod("union.stop-timeout", "30s"),
+		"stop timeout huge":    mod("union.stop-timeout", "99999999"),
 		"migrate relative":     mod("union.migrate", "app/migrate"),
 		"migrate dotdot":       mod("union.migrate", "/app/../bin/sh"),
 		"migrate with space":   mod("union.migrate", "/app/migrate --x"),
@@ -57,7 +93,7 @@ func TestRefuses(t *testing.T) {
 		"public too many":      mod("union.public-paths", strings.Repeat("/a.png,", 9)+"/a.png"),
 	}
 	for name, l := range cases {
-		if _, err := FromLabels(l, 256); err == nil {
+		if _, err := FromLabels(l, testCaps); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -182,7 +218,7 @@ func FuzzScanArchive(f *testing.F) {
 			t.Fatalf("unbounded label set: %d", len(labels))
 		}
 		// Whatever the archive carried, the labels either become a descriptor or are refused; never a panic, never an unvalidated value.
-		if d, err := FromLabels(labels, 256); err == nil {
+		if d, err := FromLabels(labels, testCaps); err == nil {
 			if d.MemoryMiB < 32 || d.MemoryMiB > 256 || d.Label == "" {
 				t.Fatalf("%+v", d)
 			}
@@ -195,7 +231,7 @@ func FuzzFromLabels(f *testing.F) {
 	f.Add("../x", "mysql", "health", "-1", "migrate", "/etc/passwd")
 	f.Fuzz(func(t *testing.T, label, db, health, mem, migrate, public string) {
 		d, err := FromLabels(map[string]string{"union.label": label, "union.database": db, "union.health-path": health, "union.memory": mem,
-			"union.migrate": migrate, "union.public-paths": public}, 256)
+			"union.migrate": migrate, "union.public-paths": public}, testCaps)
 		if err != nil {
 			return
 		}
@@ -216,14 +252,14 @@ func TestHealthPathCannotTraverse(t *testing.T) {
 	for _, p := range []string{"/..", "/../x", "/a/../b", "//x", "/a//b", "/..png"} { // any ".." is refused, as for the migrate path
 		l := good()
 		l["union.health-path"] = p
-		if _, err := FromLabels(l, 256); err == nil {
+		if _, err := FromLabels(l, testCaps); err == nil {
 			t.Errorf("%q accepted", p)
 		}
 	}
 	for _, p := range []string{"/health", "/", "/a/b.c", "/a-b_c~d"} {
 		l := good()
 		l["union.health-path"] = p
-		if _, err := FromLabels(l, 256); err != nil {
+		if _, err := FromLabels(l, testCaps); err != nil {
 			t.Errorf("%q refused: %v", p, err)
 		}
 	}
@@ -233,7 +269,7 @@ func TestMigrateArgvForms(t *testing.T) {
 	with := func(v string) (Descriptor, error) {
 		m := good()
 		m["union.migrate"] = v
-		return FromLabels(m, 256)
+		return FromLabels(m, testCaps)
 	}
 	d, err := with(`["/app/migrate","up","--target=latest"]`)
 	if err != nil || d.Migrate != "/app/migrate" || !slices.Equal(d.MigrateArgs, []string{"up", "--target=latest"}) {

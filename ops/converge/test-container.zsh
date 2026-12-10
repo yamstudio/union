@@ -12,6 +12,7 @@
 # Usage: ops/converge/test-container.zsh [-k]   (needs rootless podman and network; -k keeps the container for inspection)
 emulate -L zsh
 setopt err_exit no_unset pipe_fail
+zmodload zsh/datetime
 
 typeset -a opt_k opt_h
 zparseopts -D -E -- k=opt_k h=opt_h
@@ -48,9 +49,11 @@ oidA=11111111-1111-4111-8111-111111111111
 oidB=22222222-2222-4222-8222-222222222222
 mkdir -p $tmp/blobs/$oidA $tmp/blobs/$oidB
 typeset -A sha
-for spec in v1:e2eapp v2:e2eapp f1:e2efail; do  # version:label
+for spec in v1:e2eapp v2:e2eapp b1:e2eapp f1:e2efail; do  # version:label
   v=${spec%%:*}
-  podman build -q --no-cache -t localhost/e2eapp:$v --build-arg VERSION=$v --build-arg LABEL=${spec#*:} -f $here/Containerfile.app $tmp/appctx > /dev/null
+  extra=()
+  if [[ $v == b1 ]]; then extra=(--label union.class=batch --label union.memory=1024 --label union.stop-timeout=60); fi
+  podman build -q --no-cache -t localhost/e2eapp:$v --build-arg VERSION=$v --build-arg LABEL=${spec#*:} $extra -f $here/Containerfile.app $tmp/appctx > /dev/null
   podman save --format docker-archive localhost/e2eapp:$v | gzip -n > $tmp/blob-$v.tar.gz
   sha[$v]=$(sha256sum $tmp/blob-$v.tar.gz | cut -d' ' -f1)
   for oid in $oidA $oidB; do cp $tmp/blob-$v.tar.gz $tmp/blobs/$oid/app-$v-${sha[$v]}.tar.gz; done
@@ -84,6 +87,7 @@ check "first run installed packages, firewall, postgres config, update policy" \
   "grep -q 'changed: packages' $tmp/run1.txt && grep -q 'nftables table union loaded' $tmp/run1.txt && grep -q 'union.conf' $tmp/run1.txt && grep -q 52union-unattended $tmp/run1.txt"
 check "second run changes nothing" "bundle > $tmp/run2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/run2.txt"
 check "verify passes" "bundle verify > $tmp/verify.txt 2>&1 && ! grep -q FAIL $tmp/verify.txt && grep -q 'only 443 is open' $tmp/verify.txt"
+check "Postgres has memory reserved all the way up its cgroups, without a restart" "sh 'for g in system.slice system.slice/system-postgresql.slice system.slice/system-postgresql.slice/postgresql@*.service; do [[ \$(cat /sys/fs/cgroup/\$g/memory.low) == 268435456 ]] || exit 1; done'"
 check "sshd is disabled and not listening (the image ships it, as the cloud image does)" "! sh 'systemctl is-active --quiet ssh; ss -ltnH | grep -q :22' && grep -q 'ssh.* disabled' $tmp/run1.txt"
 check "the resolver drop-in turns off LLMNR and mDNS" "sh 'grep -q LLMNR=no /etc/systemd/resolved.conf.d/50-union.conf && grep -q MulticastDNS=no /etc/systemd/resolved.conf.d/50-union.conf'"
 # The listener check: a loopback listener with an interface suffix (what the resolver stub looks like) passes, a wildcard one fails.
@@ -395,6 +399,48 @@ check "the socket directory is root-managed again (tmpfiles entry back)" "[[ \"\
 r=$(api rollback a) || true
 print -- "rollback after the rebuild: $r"
 check "the previous image was brought back too: a rollback works after a rebuild" "[[ '$r' == healthy* ]] && [[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
+
+# Resource classes. The far end of the connections is in the other network namespace, on an address apps are allowed to reach; the
+# app's traffic goes there through the rootless network helper, as it would to the internet.
+sh 'ip addr add 198.51.100.1/24 dev vh && ip -n peer addr add 198.51.100.2/24 dev vp
+    systemd-run -q --unit=lsink ip netns exec peer /ops/bin/e2eapp sink 198.51.100.2:7000; sleep 1' > /dev/null
+dial() { sh "curl -s --max-time 300 --unix-socket /run/apps/e2eapp/app.sock 'http://x/dial?net=$1&addr=198.51.100.2:7000&n=$2'" }
+slice_prop() { sh "systemctl show -P $1 user-20000.slice" }
+r=$(dial tcp 300) || true
+print -- "web, 300 TCP connections: $r"
+check "a web app can open 256 connections at once and no more, and those keep working" "[[ '$r' == 'opened=256 alive=256' ]]"
+sleep 3
+r=$(dial udp 300) || true
+print -- "web, 300 UDP flows: $r"
+udp=${${r#opened=}%% *}
+check "UDP flows are capped too" "(( ${udp:-0} > 150 && ${udp:-999} <= 256 ))"
+check "a web app's user slice has no CPU cap" "[[ \"\$(slice_prop CPUQuotaPerSecUSec)\" == infinity ]]"
+
+r=$(api deploy a "$(body b1 '{"APP_STOP_DELAY":"40"}')") || true
+print -- "batch deploy: $r"
+check "a batch deployment is healthy" "[[ '$r' == healthy* ]]"
+check "it gets the batch memory limit" "[[ \"\$(asuser e2eapp podman inspect --format '{{.HostConfig.Memory}}' union-e2eapp)\" == 1073741824 ]]"
+check "root caps its user slice at one CPU, with a low weight" "[[ \"\$(slice_prop CPUQuotaPerSecUSec)\" == 1s && \"\$(slice_prop CPUWeight)\" == 50 ]]"
+check "the kernel has the cap (cpu.max of the slice)" "[[ \"\$(sh 'cat /sys/fs/cgroup/user.slice/user-20000.slice/cpu.max')\" == '100000 100000' ]]"
+check "the namespace user cannot lift it" "! asuser e2eapp systemctl set-property user-20000.slice CPUQuota=400%"
+check "its processes are first in line when memory runs out" "[[ \"\$(sh 'cat /proc/\$(pgrep -n -u e2eapp -x app)/oom_score_adj')\" == 500 ]]"
+check "it is in the firewall's batch set" "sh 'nft list set inet union batch_uids | grep -qw 20000'"
+r=$(dial tcp 2100) || true
+print -- "batch, 2100 TCP connections: $r"
+check "a batch app can open 2000 connections at once and no more" "[[ '$r' == 'opened=2000 alive=2000' ]]"
+check "reloading the firewall keeps the batch set" "sh 'nft -f /etc/nftables.conf && nft list set inet union batch_uids | grep -qw 20000'"
+started=$EPOCHSECONDS
+asuser e2eapp systemctl --user stop union-e2eapp.service > /dev/null 2>&1 || true
+took=$(( EPOCHSECONDS - started ))
+print -- "stop took ${took}s"
+check "a stop waits for an app that needs 40 s (past the default 30)" "(( took >= 39 && took < 60 )) && sh 'test -e /srv/apps/e2eapp/stopped-cleanly'"
+asuser e2eapp systemctl --user start union-e2eapp.service > /dev/null 2>&1 || true
+r=$(api rollback a) || true
+print -- "rollback to the web version: $r"
+check "rolling back to the web version is healthy" "[[ '$r' == healthy* ]]"
+check "the CPU cap went with the class, in the kernel too" "[[ \"\$(sh 'cat /sys/fs/cgroup/user.slice/user-20000.slice/cpu.max')\" == 'max 100000' && \"\$(slice_prop CPUQuotaPerSecUSec)\" == infinity ]]"
+check "so did the batch set membership" "! sh 'nft list set inet union batch_uids | grep -qw 20000' && ! sh 'test -e /etc/union/nft.d/20000.nft'"
+sh 'systemctl stop lsink' > /dev/null || true
 
 # Nothing secret in the logs: neither tokens nor the storage token.
 sh 'journalctl -u union-deploy-api -u union-deploy-helper -u e2estub --no-pager > /tmp/e2ed.log'

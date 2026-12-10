@@ -1,6 +1,6 @@
 # Long-running workers
 
-Status: **draft proposal, nothing here is built.** [DESIGN.md](DESIGN.md) remains the source of truth for what exists.
+Status: **partly built.** Step 1 of the order of work exists (see below); the rest is a proposal. [DESIGN.md](DESIGN.md) remains the source of truth for what exists.
 
 ## Goal
 
@@ -19,10 +19,10 @@ Rules that still hold:
 | 1 | Where workers run | The same VM as everything else | **Decided** |
 | 2 | Access to the app's own Azure resources | The host vouches for the app to Entra (workload federation) | **Tentative** |
 | 3 | Temporary disk space | The data disk, with a hard limit per app | Open |
-| 4 | Sharing CPU, memory and disk speed | A `batch` class that gets more memory and comes second | Open |
-| 5 | VM size | Move from 4 GiB to 8 GiB of memory | Open |
+| 4 | Sharing CPU, memory and disk speed | A `batch` class that gets more memory and comes second | **Decided** (disk speed not built) |
+| 5 | VM size | Keep the current size | **Decided** |
 | 6 | Outbound address | A second, outbound-only public address for `batch` apps | Open |
-| 7 | Connection limits | A per-app cap on connections in both directions | Open |
+| 7 | Connection limits | A per-app cap on connections in both directions | **Decided** (outgoing built) |
 
 ## What an app asks for
 
@@ -114,7 +114,7 @@ All apps share one kernel. Someone who takes over an app and then exploits a ker
 
 ## Order of work
 
-1. Resource classes, connection limits and stop timeout.
+1. Resource classes, connection limits and stop timeout. **Built:** the class with its memory, CPU and open-file limits, the cap on open outgoing connections, the stop timeout and the memory reserved for Postgres. Not yet: limits on disk bandwidth, on new connections per second and on incoming requests, and refusing a deployment that would overcommit memory.
 2. Disk quotas and scratch.
 3. Host-vouched access to Azure.
 4. Second outbound address.

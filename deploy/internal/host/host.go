@@ -54,6 +54,7 @@ type Config struct {
 	ConfDir     string // /etc/union/apps: per-namespace environment files, root-owned
 	UnitDir     string // /etc/systemd/user: unit files read by every user manager
 	TmpfilesDir string // /etc/tmpfiles.d
+	NftDir      string // /etc/union/nft.d: set members the firewall includes (converge's rules), so they survive a reload and a reboot
 	EdgeDir     string // /etc/union/edge.d
 	DumpDir     string // pre-migration dumps, root only, on the data disk
 	UIDDir      string // label to uid records, root only, on the data disk: a rebuilt OS disk gives every label its old uid back
@@ -80,6 +81,7 @@ func Defaults(domain string, ex Exec) Config {
 	return Config{
 		Domain: domain, UIDMin: 20000, UIDMax: 29999, SubIDBase: 1_000_000, SubIDSize: 65536, PidsLimit: 256, KeepDumps: 3,
 		AppsDir: "/srv/apps", RunDir: "/run/apps", ConfDir: "/etc/union/apps", UnitDir: "/etc/systemd/user", TmpfilesDir: "/etc/tmpfiles.d",
+		NftDir:  "/etc/union/nft.d",
 		EdgeDir: "/etc/union/edge.d", DumpDir: "/var/lib/union/dumps", UIDDir: "/var/lib/union/uids", PGSocketDir: "/var/run/postgresql",
 		PasswdFile: "/etc/passwd", SubUIDFile: "/etc/subuid", SubGIDFile: "/etc/subgid", HomeRoot: "/home", UserRunRoot: "/run/user",
 		EdgeGroup: "union-edge", ProbeTimeout: 60 * time.Second, StartTimeout: 30 * time.Second, MigrateLimit: 10 * time.Minute,
@@ -111,7 +113,7 @@ func New(cfg Config) (*System, error) {
 	case !groupRE.MatchString(cfg.EdgeGroup):
 		return nil, errors.New("host: edge group")
 	}
-	for _, p := range []string{cfg.AppsDir, cfg.RunDir, cfg.ConfDir, cfg.UnitDir, cfg.TmpfilesDir, cfg.EdgeDir, cfg.DumpDir, cfg.UIDDir, cfg.PGSocketDir, cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile, cfg.HomeRoot, cfg.UserRunRoot} {
+	for _, p := range []string{cfg.AppsDir, cfg.RunDir, cfg.ConfDir, cfg.UnitDir, cfg.TmpfilesDir, cfg.NftDir, cfg.EdgeDir, cfg.DumpDir, cfg.UIDDir, cfg.PGSocketDir, cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile, cfg.HomeRoot, cfg.UserRunRoot} {
 		if !filepath.IsAbs(p) || p != filepath.Clean(p) || strings.ContainsAny(p, " \t\n\"'\\$%;") {
 			return nil, errors.New("host: path")
 		}
@@ -158,6 +160,12 @@ func okDesc(d descriptor.Descriptor) error {
 	}
 	if d.MemoryMiB < 32 || d.MemoryMiB > 1<<20 {
 		return invalid("memory")
+	}
+	if d.Class != "" && d.Class != descriptor.ClassWeb && d.Class != descriptor.ClassBatch {
+		return invalid("class")
+	}
+	if d.StopSeconds < 0 || d.StopSeconds > descriptor.MaxStopSeconds {
+		return invalid("stop timeout")
 	}
 	if d.Database != "postgres" && d.Database != "none" {
 		return invalid("database")
@@ -657,6 +665,9 @@ func (s *System) containerArgs(label, image string, d descriptor.Descriptor, env
 		"--env-file=" + envFile,
 		"--env=APP_SOCKET=/run/app/app.sock", "--env=APP_DATA=/data", "--env=APP_PUBLIC_URL=https://" + label + "." + s.cfg.Domain,
 	}
+	if d.Batch() {
+		a = append(a, "--oom-score-adj="+strconv.Itoa(batchOOMScore)) // when the host runs out of memory, batch goes first
+	}
 	if d.Database == "postgres" {
 		a = append(a, "--volume="+s.cfg.PGSocketDir+":"+s.cfg.PGSocketDir+":ro", "--env=PGHOST="+s.cfg.PGSocketDir, "--env=PGUSER="+label, "--env=PGDATABASE="+label)
 	}
@@ -745,8 +756,73 @@ func (s *System) unit(label, image string, d descriptor.Descriptor, envFile stri
 		return "", err
 	}
 	cmd := "/usr/bin/podman run --rm --replace --name=union-" + label + " " + strings.Join(ca, " ") + " " + image
+	limits := "TimeoutStopSec=" + strconv.Itoa(d.StopTimeout()) + "\n"
+	if d.Batch() {
+		// The rootless network helper holds a descriptor or more per connection; the default of 1024 is below the batch connection cap.
+		limits += "LimitNOFILE=" + strconv.Itoa(batchNoFile) + "\n"
+	}
 	return "# managed by union\n[Unit]\nDescription=union app " + label + "\nConditionUser=" + label + "\n\n[Service]\nType=exec\n" +
-		"Restart=on-failure\nRestartSec=3\nTimeoutStopSec=30\nExecStart=" + cmd + "\n\n[Install]\nWantedBy=default.target\n", nil
+		"Restart=on-failure\nRestartSec=3\n" + limits + "ExecStart=" + cmd + "\n\n[Install]\nWantedBy=default.target\n", nil
+}
+
+// ---- resource classes --------------------------------------------------------------------------------------------------------
+
+const (
+	batchCPUWeight = 50  // half a web app's share when both want the CPU
+	batchCPUQuota  = 100 // percent of one CPU: the hard cap
+	batchOOMScore  = 500 // above what a user manager gives its services, so the kernel picks a batch app first
+	batchNoFile    = 16384
+)
+
+// applyClass sets what the namespace user cannot set for itself: the CPU share and cap on its user slice, and its membership of the
+// firewall's batch set (which gives it the higher connection cap). Both persist across a reboot. The member file also records that the
+// slice has limits to take away again; a web namespace that never was batch has none, and nothing runs for it.
+//
+// The slice is changed with set-property, not a drop-in and a daemon-reload: a reload does not push new values to a running cgroup.
+func (s *System) applyClass(ctx context.Context, a account, d descriptor.Descriptor) error {
+	uid := strconv.Itoa(a.uid)
+	slice := "user-" + uid + ".slice"
+	member := filepath.Join(s.cfg.NftDir, uid+".nft")
+	element := []string{"element", "inet", "union", "batch_uids", "{", uid, "}"}
+	setSlice := func(weight, quota string) error {
+		if _, err := s.run(ctx, "systemctl", "set-property", slice, "CPUWeight="+weight, "CPUQuota="+quota); err != nil {
+			return fmt.Errorf("slice limits: %w", err)
+		}
+		return nil
+	}
+	nft := func(verb string) error {
+		if _, err := s.run(ctx, "nft", append([]string{verb}, element...)...); err != nil {
+			return fmt.Errorf("connection cap: %w", err)
+		}
+		return nil
+	}
+	if d.Batch() {
+		if err := os.MkdirAll(s.cfg.NftDir, 0o755); err != nil {
+			return err
+		}
+		if err := writeIfChanged(member, []byte("add "+strings.Join(element, " ")+"\n"), 0o644); err != nil {
+			return err
+		}
+		if err := setSlice(strconv.Itoa(batchCPUWeight), strconv.Itoa(batchCPUQuota)+"%"); err != nil {
+			return err
+		}
+		return nft("add")
+	}
+	if _, err := os.Lstat(member); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := setSlice("", ""); err != nil {
+		return err
+	}
+	// Adding first makes the delete succeed whether or not the element is there.
+	for _, verb := range []string{"add", "delete"} {
+		if err := nft(verb); err != nil {
+			return err
+		}
+	}
+	return os.Remove(member)
 }
 
 func (s *System) unitPath(label string) string {
@@ -785,6 +861,9 @@ func (s *System) Start(ctx context.Context, label, image string, d descriptor.De
 		if err := os.Symlink(s.unitPath(label), link); err != nil {
 			return err
 		}
+	}
+	if err := s.applyClass(ctx, a, d); err != nil {
+		return err
 	}
 	unit := "union-" + label + ".service"
 	if _, err := s.asUser(ctx, a, nil, "systemctl", "--user", "daemon-reload"); err != nil {
