@@ -1,6 +1,6 @@
 # Long-running workers
 
-Status: **partly built.** Step 1 of the order of work exists (see below); the rest is a proposal. [DESIGN.md](DESIGN.md) remains the source of truth for what exists.
+Status: **partly built.** Steps 1 and 2 of the order of work exist (see below); the rest is a proposal. [DESIGN.md](DESIGN.md) remains the source of truth for what exists.
 
 ## Goal
 
@@ -18,7 +18,7 @@ Rules that still hold:
 |---|---|---|---|
 | 1 | Where workers run | The same VM as everything else | **Decided** |
 | 2 | Access to the app's own Azure resources | The host vouches for the app to Entra (workload federation) | **Tentative** |
-| 3 | Temporary disk space | The data disk, with a hard limit per app | Open |
+| 3 | Temporary disk space | The data disk, with a hard limit per app | **Decided** |
 | 4 | Sharing CPU, memory and disk speed | A `batch` class that gets more memory and comes second | **Decided** (disk speed not built) |
 | 5 | VM size | Keep the current size | **Decided** |
 | 6 | Outbound address | A second, outbound-only public address for `batch` apps | Open |
@@ -59,7 +59,7 @@ Each app should grant itself only the roles it needs. On storage, a role without
 - The limits together stay well under the disk size, keeping a reserve for Postgres, dumps and host state. A deploy that would exceed this is refused.
 - Usage is counted in allocated blocks, not apparent file size.
 
-The data disk is formatted without project quotas today. Enabling them on a disk already in use needs it unmounted, so a short outage.
+A data disk set up without project quotas gets them once, with a short outage ([RUNBOOK.md](RUNBOOK.md), section 4).
 
 ## CPU, memory and disk speed
 
@@ -115,6 +115,6 @@ All apps share one kernel. Someone who takes over an app and then exploits a ker
 ## Order of work
 
 1. Resource classes, connection limits and stop timeout. **Built:** the class with its memory, CPU and open-file limits, the cap on open outgoing connections, the stop timeout and the memory reserved for Postgres. Not yet: limits on disk bandwidth, on new connections per second and on incoming requests, and refusing a deployment that would overcommit memory.
-2. Disk quotas and scratch.
+2. Disk quotas and scratch. **Built.**
 3. Host-vouched access to Azure.
 4. Second outbound address.

@@ -11,6 +11,7 @@
 #   UNION_PATCH              apply | dry-run (default apply; dry-run skips the package upgrade, test only)
 #   UNION_DATA_DEVICE        the data disk (default: the Azure LUN 0 link when it exists; "none" for a host without one)
 #   UNION_DATA_INIT          1 once, to format a BLANK data disk and copy the host's data onto it (services stop meanwhile)
+#   UNION_DATA_QUOTA         1 once, to turn on disk limits on a data disk set up without them (services stop meanwhile)
 #   UNION_TEST_DATA_TMPFS    1: the data device is a plain file and a tmpfs stands in for its filesystem (test only)
 #   Deploy service (all of the first four enable it; none is a secret, and none is ever committed):
 #   UNION_DEPLOY_TENANT, UNION_DEPLOY_AUDIENCE_URI, UNION_DEPLOY_AUDIENCE_ID, UNION_IMAGES_URL (https URL of the images container)
@@ -68,10 +69,12 @@ fi
 data_dev=${UNION_DATA_DEVICE:-}
 data_init=${UNION_DATA_INIT:-0}
 data_test=${UNION_TEST_DATA_TMPFS:-0}
+data_quota=${UNION_DATA_QUOTA:-0}
 data_default=/dev/disk/azure/data/by-lun/0
 if [[ -z $data_dev && -e $data_default ]]; then data_dev=$data_default; fi
 [[ -z $data_dev || $data_dev == none || $data_dev =~ ^/[A-Za-z0-9._/-]+$ ]] || die "UNION_DATA_DEVICE must be an absolute path or none"
 [[ $data_init == 0 || $data_init == 1 ]] || die "UNION_DATA_INIT must be 0 or 1"
+[[ $data_quota == 0 || $data_quota == 1 ]] || die "UNION_DATA_QUOTA must be 0 or 1"
 if [[ $data_dev == none ]]; then data_dev=; fi
 case $mode in apply | verify | print-edge-config) ;; *) die "usage: converge.sh [apply|verify|print-edge-config]" ;; esac
 
@@ -88,7 +91,7 @@ WEB_CONNECTIONS=256
 BATCH_CONNECTIONS=2000
 nft_members=/etc/union/nft.d   # written by the deploy helper, included by the rules so a reload and a reboot keep them
 POSTGRES_MEMORY=256M           # memory the kernel reclaims from others before it takes it from Postgres
-PACKAGES=(nftables nginx openssl postgresql unattended-upgrades podman uidmap passt dbus-user-session ca-certificates curl e2fsprogs)
+PACKAGES=(nftables nginx openssl postgresql unattended-upgrades podman uidmap passt dbus-user-session ca-certificates curl e2fsprogs quota)
 
 nft_rules() {
   cat <<NFT
@@ -254,7 +257,7 @@ data_mnt=/var/lib/union-data
 data_flag=/etc/union/data-disk              # on the OS disk: this host expects its data disk
 data_ready=$data_mnt/.union-data-ready      # on the data disk: it holds a complete copy and is the source of truth
 data_label=union-data
-data_map=(/var/lib/postgresql:postgresql /var/lib/union:union /srv/apps:apps "$tls:tls")
+data_map=(/var/lib/postgresql:postgresql /var/lib/union:union /srv/apps:apps /srv/scratch:scratch "$tls:tls")
 
 data_disk_state() { # absent | blank | ours | foreign
   local out rc=0
@@ -269,6 +272,31 @@ data_disk_state() { # absent | blank | ours | foreign
   else
     echo foreign
   fi
+}
+
+has_project_quota() { # the data disk's filesystem can limit a directory
+  local features
+  features=$(dumpe2fs -h "$data_dev" 2>/dev/null | grep '^Filesystem features:') || return 1
+  [[ " $features " == *" project "* ]]
+}
+
+data_mount() { # mount the data disk (the tmpfs stand-in in the test)
+  if mountpoint -q "$data_mnt"; then return 0; fi
+  if [[ $data_test == 1 ]]; then
+    mount -t tmpfs union-test "$data_mnt"
+  elif has_project_quota; then
+    mount -o prjquota "$data_dev" "$data_mnt"
+  else
+    mount "$data_dev" "$data_mnt"
+  fi
+}
+
+data_bind_all() {
+  local m src name
+  for m in "${data_map[@]}"; do
+    src=${m%:*}; name=${m##*:}
+    if ! data_bound "$src" "$name"; then mount --bind "$data_mnt/$name" "$src"; changed "$src is on the data disk"; fi
+  done
 }
 
 data_bound() { # data_bound <path> <name>: the path is a mount of that directory of the data disk
@@ -295,7 +323,7 @@ data_guards() {
   write_file "$data_flag" 0644 root:root <<<"$data_dev"
   data_guard "$sys/postgresql@.service.d" /var/lib/postgresql
   data_guard "$sys/nginx.service.d" "$tls"
-  data_guard "$sys/union-deploy-helper.service.d" /var/lib/union /srv/apps /var/lib/postgresql
+  data_guard "$sys/union-deploy-helper.service.d" /var/lib/union /srv/apps /srv/scratch /var/lib/postgresql
   data_guard "$sys/union-deploy-api.service.d" /var/lib/union
   data_guard "$sys/union-healthd.service.d" /var/lib/union
   data_guard "$sys/union-backup.service.d" /var/lib/union /var/lib/postgresql
@@ -311,7 +339,7 @@ UNIT
   write_file "$sys/user@.service.d/union-data.conf" 0644 root:root <<'UNIT'
 # managed by union converge
 [Unit]
-After=srv-apps.mount var-lib-postgresql.mount
+After=srv-apps.mount srv-scratch.mount var-lib-postgresql.mount
 UNIT
   if ((wrote)); then systemctl daemon-reload; fi
 }
@@ -321,7 +349,9 @@ data_fstab() {
   if [[ $data_test == 1 ]]; then
     source="union-test $data_mnt tmpfs nofail 0 0"
   else
-    source="UUID=$(blkid -p -s UUID -o value "$data_dev") $data_mnt ext4 defaults,nofail,discard,x-systemd.device-timeout=30s 0 2"
+    local options=defaults,nofail,discard,x-systemd.device-timeout=30s
+    if has_project_quota; then options+=,prjquota; fi
+    source="UUID=$(blkid -p -s UUID -o value "$data_dev") $data_mnt ext4 $options 0 2"
   fi
   wrote=0
   write_file /etc/fstab 0644 root:root < <(
@@ -385,14 +415,40 @@ data_copy() { # the disk holds nothing of value yet: no ready marker
   sync
 }
 
+# Turning project quotas on rewrites filesystem metadata, so the disk must be unmounted: everything that uses it stops, and starts again
+# whether or not it worked.
+data_enable_quota() {
+  local m ok=1 rc=0 edge=0
+  [[ $data_quota == 1 ]] || return 0
+  if has_project_quota; then return 0; fi
+  if systemctl is-active --quiet nginx; then edge=1; systemctl stop nginx; fi
+  data_stop_writers
+  sleep 3   # systemd notices unmounts asynchronously
+  for m in "${data_map[@]}"; do
+    if mountpoint -q "${m%:*}" && ! umount "${m%:*}"; then ok=0; fi
+  done
+  if ((ok)) && [[ $data_test != 1 ]]; then umount "$data_mnt" || ok=0; fi
+  if ((ok)); then
+    e2fsck -f -p "$data_dev" >/dev/null || rc=$?   # 1 means it repaired something
+    if ((rc > 1)) || ! tune2fs -O project -Q prjquota "$data_dev" >/dev/null; then ok=0; fi
+  fi
+  data_mount
+  data_bind_all
+  data_fstab
+  data_start_writers
+  if ((edge)); then systemctl start nginx; fi
+  ((ok)) || die "could not turn on disk quotas; the data disk is mounted again, unchanged"
+  changed "disk quotas turned on"
+}
+
 data_disk() {
-  local state m src name
+  local state m
   if [[ -z $data_dev ]]; then
     [[ ! -f $data_flag ]] || die "this host expects a data disk, but none is configured or present"
     return 0
   fi
   install -d -m 0700 -o root -g root "$tls"
-  if data_in_use; then data_guards; data_fstab; return 0; fi
+  if data_in_use; then data_guards; data_fstab; data_enable_quota; return 0; fi
   state=$(data_disk_state)
   case $state in
     absent)  die "the data disk $data_dev is not there" ;;
@@ -403,13 +459,11 @@ data_disk() {
         log "info: the data disk is blank and unused (run once with UNION_DATA_INIT=1)"
         return 0
       fi
-      mkfs.ext4 -q -L "$data_label" "$data_dev"
+      mkfs.ext4 -q -O quota,project -E quotatype=prjquota -L "$data_label" "$data_dev"
       changed "formatted the blank data disk" ;;
   esac
   install -d -m 0755 -o root -g root "$data_mnt"
-  if ! mountpoint -q "$data_mnt"; then
-    if [[ $data_test == 1 ]]; then mount -t tmpfs union-test "$data_mnt"; else mount "$data_dev" "$data_mnt"; fi
-  fi
+  data_mount
   [[ -f $data_ready || $data_init == 1 ]] || die "the data disk holds no complete copy (an interrupted run?): run once with UNION_DATA_INIT=1"
 
   data_guards          # first: from here on nothing starts on the OS disk's copy, even if this run is interrupted
@@ -419,16 +473,16 @@ data_disk() {
     pgver=$(find /etc/postgresql -mindepth 1 -maxdepth 1 -printf '%f\n' | sort -n | tail -1)
     [[ -d $data_mnt/postgresql/$pgver/main ]] || die "the data disk has no Postgres $pgver cluster"
     chown -R postgres:postgres "$data_mnt/postgresql"
+    # A disk set up before there was scratch space.
+    if [[ ! -d $data_mnt/scratch ]]; then install -d -m 0755 -o root -g root "$data_mnt/scratch"; fi
   else
     data_copy
   fi
   data_fstab
-  for m in "${data_map[@]}"; do
-    src=${m%:*}; name=${m##*:}
-    if ! data_bound "$src" "$name"; then mount --bind "$data_mnt/$name" "$src"; changed "$src is on the data disk"; fi
-  done
+  data_bind_all
   data_in_use || die "the data disk mounts are not in place"
   data_start_writers
+  data_enable_quota
 }
 
 [[ $EUID -eq 0 ]] || die "run as root"
@@ -486,7 +540,7 @@ if [[ $mode == apply ]]; then
   done
   install -d -m 0755 -o root -g root /opt/union /etc/union /var/lib/union
   install -d -m 0700 -o root -g root /var/lib/union/state
-  install -d -m 0755 -o root -g root /srv/apps
+  install -d -m 0755 -o root -g root /srv/apps /srv/scratch
 
   # --- data disk: before anything below writes data (Postgres settings, the origin key, the deploy state) ----------------------
   data_disk
@@ -914,6 +968,13 @@ if [[ -n $data_dev || -f $data_flag ]]; then
   for m in "${data_map[@]}"; do
     expect "${m%:*} is on the data disk (if never set up: run once with UNION_DATA_INIT=1)" data_bound "${m%:*}" "${m##*:}"
   done
+  if [[ -n $data_dev ]] && has_project_quota; then
+    if [[ $data_test != 1 ]]; then
+      expect "disk quotas are enforced" bash -c 'findmnt --noheadings --output OPTIONS --mountpoint "$1" | grep -qw prjquota' _ "$data_mnt"
+    fi
+  else
+    log "info: disk quotas are off, so no app can have scratch space (run once with UNION_DATA_QUOTA=1)"
+  fi
 fi
 expect "automatic reboot policy set" grep -q 'Automatic-Reboot "true"' /etc/apt/apt.conf.d/52union-unattended
 if [[ -f /var/run/reboot-required ]]; then log "info: a reboot is required (the night window handles it)"; fi

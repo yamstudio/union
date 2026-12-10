@@ -48,8 +48,11 @@ type Config struct {
 	SubIDSize      uint32 // sub-ids per namespace (65536 on a real host)
 	PidsLimit      int
 	KeepDumps      int // pre-migration dumps kept per namespace
+	DataQuotaMiB   int // hard limit on one namespace's data directory, where the disk can enforce it
 
 	AppsDir     string // /srv/apps: per-namespace data directories
+	ScratchDir  string // /srv/scratch: per-namespace temporary space, on the data disk, never backed up
+	QuotaMount  string // /var/lib/union-data: the data disk's mount; disk limits apply when it is mounted with project quotas
 	RunDir      string // /run/apps: per-namespace socket directories (recreated at boot by tmpfiles.d)
 	ConfDir     string // /etc/union/apps: per-namespace environment files, root-owned
 	UnitDir     string // /etc/systemd/user: unit files read by every user manager
@@ -79,9 +82,9 @@ type Config struct {
 // Defaults returns the production layout for a Debian host.
 func Defaults(domain string, ex Exec) Config {
 	return Config{
-		Domain: domain, UIDMin: 20000, UIDMax: 29999, SubIDBase: 1_000_000, SubIDSize: 65536, PidsLimit: 256, KeepDumps: 3,
+		Domain: domain, UIDMin: 20000, UIDMax: 29999, SubIDBase: 1_000_000, SubIDSize: 65536, PidsLimit: 256, KeepDumps: 3, DataQuotaMiB: 5120,
 		AppsDir: "/srv/apps", RunDir: "/run/apps", ConfDir: "/etc/union/apps", UnitDir: "/etc/systemd/user", TmpfilesDir: "/etc/tmpfiles.d",
-		NftDir:  "/etc/union/nft.d",
+		NftDir: "/etc/union/nft.d", ScratchDir: "/srv/scratch", QuotaMount: "/var/lib/union-data",
 		EdgeDir: "/etc/union/edge.d", DumpDir: "/var/lib/union/dumps", UIDDir: "/var/lib/union/uids", PGSocketDir: "/var/run/postgresql",
 		PasswdFile: "/etc/passwd", SubUIDFile: "/etc/subuid", SubGIDFile: "/etc/subgid", HomeRoot: "/home", UserRunRoot: "/run/user",
 		EdgeGroup: "union-edge", ProbeTimeout: 60 * time.Second, StartTimeout: 30 * time.Second, MigrateLimit: 10 * time.Minute,
@@ -108,12 +111,12 @@ func New(cfg Config) (*System, error) {
 		return nil, errors.New("host: sub-id range")
 	case uint64(cfg.SubIDBase)+uint64(cfg.UIDMax-cfg.UIDMin+1)*uint64(cfg.SubIDSize) > 1<<32-2:
 		return nil, errors.New("host: sub-id range does not fit")
-	case cfg.PidsLimit < 16 || cfg.KeepDumps < 1:
+	case cfg.PidsLimit < 16 || cfg.KeepDumps < 1 || cfg.DataQuotaMiB < 1:
 		return nil, errors.New("host: limits")
 	case !groupRE.MatchString(cfg.EdgeGroup):
 		return nil, errors.New("host: edge group")
 	}
-	for _, p := range []string{cfg.AppsDir, cfg.RunDir, cfg.ConfDir, cfg.UnitDir, cfg.TmpfilesDir, cfg.NftDir, cfg.EdgeDir, cfg.DumpDir, cfg.UIDDir, cfg.PGSocketDir, cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile, cfg.HomeRoot, cfg.UserRunRoot} {
+	for _, p := range []string{cfg.AppsDir, cfg.RunDir, cfg.ConfDir, cfg.UnitDir, cfg.TmpfilesDir, cfg.NftDir, cfg.ScratchDir, cfg.QuotaMount, cfg.EdgeDir, cfg.DumpDir, cfg.UIDDir, cfg.PGSocketDir, cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile, cfg.HomeRoot, cfg.UserRunRoot} {
 		if !filepath.IsAbs(p) || p != filepath.Clean(p) || strings.ContainsAny(p, " \t\n\"'\\$%;") {
 			return nil, errors.New("host: path")
 		}
@@ -166,6 +169,9 @@ func okDesc(d descriptor.Descriptor) error {
 	}
 	if d.StopSeconds < 0 || d.StopSeconds > descriptor.MaxStopSeconds {
 		return invalid("stop timeout")
+	}
+	if d.ScratchGiB < 0 || d.ScratchGiB > 1<<20 {
+		return invalid("scratch")
 	}
 	if d.Database != "postgres" && d.Database != "none" {
 		return invalid("database")
@@ -665,6 +671,9 @@ func (s *System) containerArgs(label, image string, d descriptor.Descriptor, env
 		"--env-file=" + envFile,
 		"--env=APP_SOCKET=/run/app/app.sock", "--env=APP_DATA=/data", "--env=APP_PUBLIC_URL=https://" + label + "." + s.cfg.Domain,
 	}
+	if d.ScratchGiB > 0 {
+		a = append(a, "--volume="+filepath.Join(s.cfg.ScratchDir, label)+":/scratch:rw", "--env=APP_SCRATCH=/scratch")
+	}
 	if d.Batch() {
 		a = append(a, "--oom-score-adj="+strconv.Itoa(batchOOMScore)) // when the host runs out of memory, batch goes first
 	}
@@ -721,7 +730,10 @@ func (s *System) Migrate(ctx context.Context, label, image string, d descriptor.
 	if err != nil {
 		return err
 	}
-	ca, err := s.containerArgs(label, image, d, envFile)
+	// A migration gets no scratch space: it runs before the new version's storage is set up, and has nothing temporary to keep.
+	md := d
+	md.ScratchGiB = 0
+	ca, err := s.containerArgs(label, image, md, envFile)
 	if err != nil {
 		return err
 	}
@@ -762,7 +774,10 @@ func (s *System) unit(label, image string, d descriptor.Descriptor, envFile stri
 		limits += "LimitNOFILE=" + strconv.Itoa(batchNoFile) + "\n"
 	}
 	return "# managed by union\n[Unit]\nDescription=union app " + label + "\nConditionUser=" + label + "\n\n[Service]\nType=exec\n" +
-		"Restart=on-failure\nRestartSec=3\n" + limits + "ExecStart=" + cmd + "\n\n[Install]\nWantedBy=default.target\n", nil
+		// The container runs in a cgroup of its own, so one that outlives the stop timeout survives systemd killing podman. It must not
+		// go on serving: remove whatever is left.
+		"Restart=on-failure\nRestartSec=3\n" + limits + "ExecStart=" + cmd + "\nExecStopPost=-/usr/bin/podman rm --force --ignore --time=0 union-" + label +
+		"\n\n[Install]\nWantedBy=default.target\n", nil
 }
 
 // ---- resource classes --------------------------------------------------------------------------------------------------------
@@ -825,6 +840,115 @@ func (s *System) applyClass(ctx context.Context, a account, d descriptor.Descrip
 	return os.Remove(member)
 }
 
+// ---- disk limits -------------------------------------------------------------------------------------------------------------
+
+// A directory's limit is an ext4 project quota: every file under it counts against one project id, whoever writes it, and a process in a
+// container (its own user namespace) cannot change the id. Scratch uses the namespace uid as its id, the data directory the uid plus
+// dataProject.
+const (
+	dataProject   = 100_000
+	scratchInodes = 1_000_000
+	dataInodes    = 500_000
+)
+
+// ErrNoQuota refuses an app that asks for scratch space on a host whose disk cannot limit it.
+var ErrNoQuota = errors.New("host: this host has no disk quotas, so it cannot give scratch space")
+
+// ScratchReady reports whether scratch space can be given: the data disk is mounted with project quotas.
+func (s *System) ScratchReady(ctx context.Context) error {
+	out, err := s.run(ctx, "findmnt", "--noheadings", "--output", "OPTIONS", "--mountpoint", s.cfg.QuotaMount)
+	if err == nil {
+		for _, o := range strings.Split(strings.TrimSpace(string(out)), ",") {
+			if o == "prjquota" {
+				return nil
+			}
+		}
+	}
+	return ErrNoQuota
+}
+
+// applyStorage limits the data directory and creates, resizes or removes the scratch directory. On a disk without quotas it does
+// nothing, unless the app needs scratch.
+func (s *System) applyStorage(ctx context.Context, a account, d descriptor.Descriptor) error {
+	if err := s.ScratchReady(ctx); err != nil {
+		if d.ScratchGiB > 0 {
+			return err
+		}
+		return nil
+	}
+	if err := s.limitDir(ctx, a, filepath.Join(s.cfg.AppsDir, a.name), a.uid+dataProject, int64(s.cfg.DataQuotaMiB)<<10, dataInodes); err != nil {
+		return fmt.Errorf("data limit: %w", err)
+	}
+	scratch := filepath.Join(s.cfg.ScratchDir, a.name)
+	if d.ScratchGiB > 0 {
+		if _, err := s.run(ctx, "install", "-d", "-m", "0700", "-o", a.name, "-g", a.name, scratch); err != nil {
+			return fmt.Errorf("scratch dir: %w", err)
+		}
+		if err := s.limitDir(ctx, a, scratch, a.uid, int64(d.ScratchGiB)<<20, scratchInodes); err != nil {
+			return fmt.Errorf("scratch limit: %w", err)
+		}
+		return nil
+	}
+	// A version that no longer asks for scratch gives the space back. The app is stopped first, and RemoveAll never follows a link.
+	if _, err := os.Lstat(scratch); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := s.halt(ctx, a); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(scratch); err != nil {
+		return fmt.Errorf("remove scratch: %w", err)
+	}
+	return s.setQuota(ctx, a.uid, 0, 0)
+}
+
+// limitDir puts dir and everything in it under project id and sets that project's limit.
+func (s *System) limitDir(ctx context.Context, a account, dir string, id int, kib int64, inodes int) error {
+	out, err := s.run(ctx, "lsattr", "-d", "-p", "--", dir)
+	if err != nil {
+		return fmt.Errorf("lsattr: %w", err)
+	}
+	// "<project> <flags> <path>"; P among the flags means new files inherit the project.
+	f := strings.Fields(string(out))
+	if len(f) < 2 || f[0] != strconv.Itoa(id) || !strings.Contains(f[1], "P") {
+		// Files that exist already are tagged as root, so nothing of the app's may be running to swap them meanwhile.
+		if err := s.halt(ctx, a); err != nil {
+			return err
+		}
+		project := strconv.Itoa(id)
+		// Only regular files and directories (never a link). Directories also pass the project on; the top one is tagged last, so an
+		// interrupted run is repeated.
+		if _, err := s.run(ctx, "find", dir, "-xdev", "-type", "f", "-exec", "chattr", "-p", project, "{}", "+"); err != nil {
+			return fmt.Errorf("tag files: %w", err)
+		}
+		if _, err := s.run(ctx, "find", dir, "-xdev", "-depth", "-type", "d", "-exec", "chattr", "-p", project, "+P", "{}", "+"); err != nil {
+			return fmt.Errorf("tag directories: %w", err)
+		}
+	}
+	return s.setQuota(ctx, id, kib, inodes)
+}
+
+// setQuota sets the hard limits of a project (zero removes them).
+func (s *System) setQuota(ctx context.Context, id int, kib int64, inodes int) error {
+	if _, err := s.run(ctx, "setquota", "-P", strconv.Itoa(id), "0", strconv.FormatInt(kib, 10), "0", strconv.Itoa(inodes), s.cfg.QuotaMount); err != nil {
+		return fmt.Errorf("setquota: %w", err)
+	}
+	return nil
+}
+
+// halt stops the namespace's service if it is running.
+func (s *System) halt(ctx context.Context, a account) error {
+	if !s.Active(ctx, a.name) {
+		return nil
+	}
+	if _, err := s.asUser(ctx, a, nil, "systemctl", "--user", "stop", "--", "union-"+a.name+".service"); err != nil {
+		return fmt.Errorf("stop: %w", err)
+	}
+	return nil
+}
+
 func (s *System) unitPath(label string) string {
 	return filepath.Join(s.cfg.UnitDir, "union-"+label+".service")
 }
@@ -865,7 +989,14 @@ func (s *System) Start(ctx context.Context, label, image string, d descriptor.De
 	if err := s.applyClass(ctx, a, d); err != nil {
 		return err
 	}
+	if err := s.applyStorage(ctx, a, d); err != nil {
+		return err
+	}
 	unit := "union-" + label + ".service"
+	// The running version stops before the new unit is loaded, so it gets the stop timeout it asked for, not the new version's.
+	if err := s.halt(ctx, a); err != nil {
+		return err
+	}
 	if _, err := s.asUser(ctx, a, nil, "systemctl", "--user", "daemon-reload"); err != nil {
 		return fmt.Errorf("daemon-reload: %w", err)
 	}

@@ -29,6 +29,8 @@ type Descriptor struct {
 	Class string
 	// StopSeconds is how long the app gets to shut down; zero means DefaultStopSeconds.
 	StopSeconds int
+	// ScratchGiB is the size of the temporary disk space the app asked for; zero means none.
+	ScratchGiB int
 }
 
 // Batch reports whether the app asked for the batch class: more memory and connections, and it comes after the web apps.
@@ -42,11 +44,11 @@ func (d Descriptor) StopTimeout() int {
 	return d.StopSeconds
 }
 
-// Caps are the platform's maximum memory limit per class.
-type Caps struct{ WebMemoryMiB, BatchMemoryMiB int }
+// Caps are the platform's maximums for one app: memory by class, and scratch space.
+type Caps struct{ WebMemoryMiB, BatchMemoryMiB, ScratchGiB int }
 
 // DefaultCaps are the platform's own.
-var DefaultCaps = Caps{WebMemoryMiB: 512, BatchMemoryMiB: 1024}
+var DefaultCaps = Caps{WebMemoryMiB: 512, BatchMemoryMiB: 1024, ScratchGiB: 40}
 
 var (
 	healthRE  = regexp.MustCompile(`^/[A-Za-z0-9._~/-]{0,64}$`)
@@ -71,7 +73,7 @@ const (
 	MaxStopSeconds     = 90
 )
 
-var known = map[string]bool{"label": true, "port-kind": true, "health-path": true, "memory": true, "database": true, "migrate": true, "public-paths": true, "class": true, "stop-timeout": true}
+var known = map[string]bool{"label": true, "port-kind": true, "health-path": true, "memory": true, "database": true, "migrate": true, "public-paths": true, "class": true, "stop-timeout": true, "scratch": true}
 
 // ErrInvalid wraps every descriptor refusal.
 var ErrInvalid = errors.New("invalid descriptor")
@@ -81,7 +83,7 @@ func bad(format string, a ...any) error {
 }
 
 // FromLabels validates image labels. Any union.* key outside the contract is refused so a typo cannot silently weaken a setting.
-// caps are the platform's: a larger memory request or stop timeout is clamped, never granted.
+// caps are the platform's: a larger memory, scratch or stop timeout request is clamped, never granted.
 func FromLabels(labels map[string]string, caps Caps) (Descriptor, error) {
 	get := map[string]string{}
 	for k, v := range labels {
@@ -125,6 +127,13 @@ func FromLabels(labels map[string]string, caps Caps) (Descriptor, error) {
 			return Descriptor{}, bad("stop-timeout")
 		}
 		d.StopSeconds = min(n, MaxStopSeconds)
+	}
+	if v, ok := get["scratch"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1<<20 {
+			return Descriptor{}, bad("scratch")
+		}
+		d.ScratchGiB = min(n, caps.ScratchGiB)
 	}
 	if v, ok := get["memory"]; ok {
 		n, err := strconv.Atoi(v)

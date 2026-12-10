@@ -25,7 +25,8 @@ Every key is a label named `union.<key>`. Anything else under `union.` is refuse
 | `health-path` | no | Default `/health`. Must answer **200** with no sign-in. `^/[A-Za-z0-9._~/-]{0,64}$`, no `..`, no `//`. A redirect is not healthy. |
 | `class` | no | `web` (default) or `batch`, for an app that works in the background and needs more (section 3). |
 | `memory` | no | MiB, default 256, clamped to the class maximum. |
-| `stop-timeout` | no | Seconds the app gets to exit after `SIGTERM` (a deployment, a rollback, a reboot) before it is killed. Default 30, clamped to 90. |
+| `scratch` | no | GiB of temporary disk space at `/scratch`, clamped to 40. See section 3. |
+| `stop-timeout` | no | Seconds the app gets to exit after `SIGTERM` (a deployment, a rollback, a reboot) before it is killed. Default 30, clamped to 90. The running version's own value applies. |
 | `migrate` | no | The migration executable, run once per deployment before the new version starts (see section 5). An absolute path, or a JSON array `["/path","arg",...]` for arguments. |
 | `public-paths` | no | Validated and recorded, **not enforced by union** (see `DESIGN.md` section 3.3). Do not rely on it. |
 
@@ -37,11 +38,12 @@ Run read-only, all capabilities dropped, no new privileges, memory and process l
 |---|---|
 | `APP_SOCKET` | `/run/app/app.sock`: listen for HTTP here. No TCP port exists. |
 | `APP_DATA` | `/data`, persistent, private to the app. |
+| `APP_SCRATCH` | With `scratch`: `/scratch`, temporary space, private to the app. |
 | `APP_PUBLIC_URL` | `https://<label>.<domain>`: the app's own public address. |
 | `PGHOST`, `PGUSER`, `PGDATABASE` | With `database=postgres`: the socket directory, the role and the database (both named like the label). No password: authentication is by the kernel's peer uid over the unix socket. |
 | `APP_*`, `ASPNETCORE_*`, `DOTNET_*` | The `env` map of the deployment (section 6). |
 
-The platform's variables (`APP_SOCKET`, `APP_DATA`, `APP_PUBLIC_URL`, `ASPNETCORE_URLS`, `ASPNETCORE_HTTP_PORTS`, `ASPNETCORE_HTTPS_PORTS`, `DOTNET_STARTUP_HOOKS`, `ASPNETCORE_HOSTINGSTARTUPASSEMBLIES`, `DOTNET_ADDITIONAL_DEPS`) cannot be set through `env`, in any capitalisation.
+The platform's variables (`APP_SOCKET`, `APP_DATA`, `APP_SCRATCH`, `APP_PUBLIC_URL`, `ASPNETCORE_URLS`, `ASPNETCORE_HTTP_PORTS`, `ASPNETCORE_HTTPS_PORTS`, `DOTNET_STARTUP_HOOKS`, `ASPNETCORE_HOSTINGSTARTUPASSEMBLIES`, `DOTNET_ADDITIONAL_DEPS`) cannot be set through `env`, in any capitalisation.
 
 The class sets the limits the platform enforces:
 
@@ -53,6 +55,8 @@ The class sets the limits the platform enforces:
 | When the host runs out of memory | | killed first |
 
 Over the connection cap a new connection is refused and the open ones carry on. A UDP flow counts as a connection until it has been idle for a while (up to a few minutes), and DNS lookups count too.
+
+**Scratch space** is for what the app can rebuild or fetch again. It is never backed up and may be emptied at any time, a restart included; a version that no longer asks for it loses its contents. The size is a hard limit: writing past it fails with "disk quota exceeded". All apps' scratch space together is limited too (45 GiB), and a deployment that would exceed that, or that asks for scratch on a host without disk quotas, is refused. The migration runs without it. `/data` has a hard limit of 5 GiB on such a host. `/scratch` and `/data` are separate mounts, so moving a file between them copies it.
 
 ## 4. Requests arrive from the edge
 
