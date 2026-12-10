@@ -44,10 +44,10 @@ type System interface {
 
 // Config holds platform limits.
 type Config struct {
-	Blob         *blob.Client
-	WorkDir      string // downloads land here and are removed after the job
-	MaxMemoryMiB int
-	Scan         descriptor.Limits
+	Blob    *blob.Client
+	WorkDir string // downloads land here and are removed after the job
+	Memory  descriptor.Caps
+	Scan    descriptor.Limits
 	// Caps (zero means unchecked, for tests only; the binary always sets them). A deployment that would exceed one is refused with the
 	// previous version left running.
 	MaxNamespaces int // bound labels
@@ -306,5 +306,5 @@ func (h *Helper) describe(archive string) (descriptor.Descriptor, error) {
 	if err != nil {
 		return descriptor.Descriptor{}, err
 	}
-	return descriptor.FromLabels(labels, h.Cfg.MaxMemoryMiB)
+	return descriptor.FromLabels(labels, h.Cfg.Memory)
 }

@@ -127,12 +127,16 @@ func run() int {
 		failf("the archive is not one the platform accepts: %v", err)
 		return 1
 	}
-	d, err := descriptor.FromLabels(labels, 256)
+	d, err := descriptor.FromLabels(labels, descriptor.DefaultCaps)
 	if err != nil {
 		failf("descriptor: %v", err)
 		return 1
 	}
-	pass("descriptor: label %q, database %s, memory %d MiB, health %s", d.Label, d.Database, d.MemoryMiB, d.HealthPath)
+	class := descriptor.ClassWeb
+	if d.Batch() {
+		class = descriptor.ClassBatch
+	}
+	pass("descriptor: label %q, class %s, database %s, memory %d MiB, health %s, stop timeout %d s", d.Label, class, d.Database, d.MemoryMiB, d.HealthPath, d.StopTimeout())
 	env, err := readEnvFile(*envFile)
 	if err == nil {
 		err = request.ValidEnv(env)

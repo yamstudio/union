@@ -25,7 +25,28 @@ type Descriptor struct {
 	Migrate     string   // absolute path in the image, or empty
 	MigrateArgs []string // arguments handed to Migrate (at most MaxMigrateArgs, each matching MigrateArgRE)
 	PublicPaths []string
+	// Class is ClassWeb or ClassBatch; empty (a record written before classes existed) means web.
+	Class string
+	// StopSeconds is how long the app gets to shut down; zero means DefaultStopSeconds.
+	StopSeconds int
 }
+
+// Batch reports whether the app asked for the batch class: more memory and connections, and it comes after the web apps.
+func (d Descriptor) Batch() bool { return d.Class == ClassBatch }
+
+// StopTimeout is the number of seconds the app gets between the stop signal and being killed.
+func (d Descriptor) StopTimeout() int {
+	if d.StopSeconds == 0 {
+		return DefaultStopSeconds
+	}
+	return d.StopSeconds
+}
+
+// Caps are the platform's maximum memory limit per class.
+type Caps struct{ WebMemoryMiB, BatchMemoryMiB int }
+
+// DefaultCaps are the platform's own.
+var DefaultCaps = Caps{WebMemoryMiB: 512, BatchMemoryMiB: 1024}
 
 var (
 	healthRE  = regexp.MustCompile(`^/[A-Za-z0-9._~/-]{0,64}$`)
@@ -42,9 +63,15 @@ const (
 	maxPublicPaths   = 8
 	MaxMigrateArgs   = 8
 	DefaultMemoryMiB = 256
+	ClassWeb         = "web"
+	ClassBatch       = "batch"
+	// DefaultStopSeconds and MaxStopSeconds bound union.stop-timeout. The maximum stays below the time systemd gives a whole user
+	// manager to stop at shutdown.
+	DefaultStopSeconds = 30
+	MaxStopSeconds     = 90
 )
 
-var known = map[string]bool{"label": true, "port-kind": true, "health-path": true, "memory": true, "database": true, "migrate": true, "public-paths": true}
+var known = map[string]bool{"label": true, "port-kind": true, "health-path": true, "memory": true, "database": true, "migrate": true, "public-paths": true, "class": true, "stop-timeout": true}
 
 // ErrInvalid wraps every descriptor refusal.
 var ErrInvalid = errors.New("invalid descriptor")
@@ -54,8 +81,8 @@ func bad(format string, a ...any) error {
 }
 
 // FromLabels validates image labels. Any union.* key outside the contract is refused so a typo cannot silently weaken a setting.
-// maxMemoryMiB is the platform cap: a larger request is clamped, never granted.
-func FromLabels(labels map[string]string, maxMemoryMiB int) (Descriptor, error) {
+// caps are the platform's: a larger memory request or stop timeout is clamped, never granted.
+func FromLabels(labels map[string]string, caps Caps) (Descriptor, error) {
 	get := map[string]string{}
 	for k, v := range labels {
 		if !strings.HasPrefix(k, prefix) {
@@ -80,6 +107,24 @@ func FromLabels(labels map[string]string, maxMemoryMiB int) (Descriptor, error) 
 			return Descriptor{}, bad("health-path")
 		}
 		d.HealthPath = v
+	}
+	maxMemoryMiB := caps.WebMemoryMiB
+	if v, ok := get["class"]; ok {
+		switch v {
+		case ClassWeb:
+		case ClassBatch:
+			maxMemoryMiB = caps.BatchMemoryMiB
+		default:
+			return Descriptor{}, bad("class")
+		}
+		d.Class = v
+	}
+	if v, ok := get["stop-timeout"]; ok {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1<<20 {
+			return Descriptor{}, bad("stop-timeout")
+		}
+		d.StopSeconds = min(n, MaxStopSeconds)
 	}
 	if v, ok := get["memory"]; ok {
 		n, err := strconv.Atoi(v)

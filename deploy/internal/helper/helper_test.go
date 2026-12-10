@@ -194,10 +194,10 @@ func newRig(t *testing.T) *rig {
 		Sys:   r.sys,
 		State: st,
 		Cfg: Config{
-			Blob:         &blob.Client{Base: r.srv.URL, Token: func(context.Context) (string, error) { return "t", nil }, MaxBytes: 1 << 20, AllowHTTP: true},
-			WorkDir:      t.TempDir(),
-			MaxMemoryMiB: 256,
-			Scan:         descriptor.DefaultLimits,
+			Blob:    &blob.Client{Base: r.srv.URL, Token: func(context.Context) (string, error) { return "t", nil }, MaxBytes: 1 << 20, AllowHTTP: true},
+			WorkDir: t.TempDir(),
+			Memory:  descriptor.Caps{WebMemoryMiB: 256, BatchMemoryMiB: 1024},
+			Scan:    descriptor.DefaultLimits,
 		},
 	}
 	return r

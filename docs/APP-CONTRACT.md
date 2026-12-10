@@ -23,7 +23,9 @@ Every key is a label named `union.<key>`. Anything else under `union.` is refuse
 | `database` | yes | `postgres` or `none`. |
 | `port-kind` | no | Only `unix`, which is the contract. |
 | `health-path` | no | Default `/health`. Must answer **200** with no sign-in. `^/[A-Za-z0-9._~/-]{0,64}$`, no `..`, no `//`. A redirect is not healthy. |
-| `memory` | no | MiB, default 256, clamped to the platform maximum. |
+| `class` | no | `web` (default) or `batch`, for an app that works in the background and needs more (section 3). |
+| `memory` | no | MiB, default 256, clamped to the class maximum. |
+| `stop-timeout` | no | Seconds the app gets to exit after `SIGTERM` (a deployment, a rollback, a reboot) before it is killed. Default 30, clamped to 90. |
 | `migrate` | no | The migration executable, run once per deployment before the new version starts (see section 5). An absolute path, or a JSON array `["/path","arg",...]` for arguments. |
 | `public-paths` | no | Validated and recorded, **not enforced by union** (see `DESIGN.md` section 3.3). Do not rely on it. |
 
@@ -40,6 +42,17 @@ Run read-only, all capabilities dropped, no new privileges, memory and process l
 | `APP_*`, `ASPNETCORE_*`, `DOTNET_*` | The `env` map of the deployment (section 6). |
 
 The platform's variables (`APP_SOCKET`, `APP_DATA`, `APP_PUBLIC_URL`, `ASPNETCORE_URLS`, `ASPNETCORE_HTTP_PORTS`, `ASPNETCORE_HTTPS_PORTS`, `DOTNET_STARTUP_HOOKS`, `ASPNETCORE_HOSTINGSTARTUPASSEMBLIES`, `DOTNET_ADDITIONAL_DEPS`) cannot be set through `env`, in any capitalisation.
+
+The class sets the limits the platform enforces:
+
+| | `web` | `batch` |
+|---|---|---|
+| Memory maximum | 512 MiB | 1024 MiB |
+| CPU | not capped | at most one CPU, and it yields to web apps when both want it |
+| Outgoing connections open at once | 256 | 2000 |
+| When the host runs out of memory | | killed first |
+
+Over the connection cap a new connection is refused and the open ones carry on. A UDP flow counts as a connection until it has been idle for a while (up to a few minutes), and DNS lookups count too.
 
 ## 4. Requests arrive from the edge
 
@@ -99,7 +112,7 @@ A deployment restarts the app in place, so it is briefly unavailable; there is n
 cd deploy && go run ./cmd/union-contract [-env-file FILE] app.tar.gz
 ```
 
-`.github/actions/contract` runs it in CI. It stands in for the platform's checks, not for the platform: the app runs as the invoking user, the throwaway Postgres trusts the socket (the platform uses peer authentication), and no firewall or quota applies.
+`.github/actions/contract` runs it in CI. It stands in for the platform's checks, not for the platform: the app runs as the invoking user, the throwaway Postgres trusts the socket (the platform uses peer authentication), and no firewall, CPU cap or quota applies.
 
 ## 9. Backups and recovery
 

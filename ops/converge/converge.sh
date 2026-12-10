@@ -83,6 +83,11 @@ APP_UID_MIN=20000
 APP_UID_MAX=29999
 WIRE_SERVER=168.63.129.16   # Azure platform address: DNS, guest agent. The metadata address is in the denied set (link-local).
 METADATA=169.254.169.254    # Azure instance metadata, including the managed identity's token endpoint.
+# Connections one app may have open at once, outgoing, by class (the deploy helper puts batch apps in the batch_uids set).
+WEB_CONNECTIONS=256
+BATCH_CONNECTIONS=2000
+nft_members=/etc/union/nft.d   # written by the deploy helper, included by the rules so a reload and a reboot keep them
+POSTGRES_MEMORY=256M           # memory the kernel reclaims from others before it takes it from Postgres
 PACKAGES=(nftables nginx openssl postgresql unattended-upgrades podman uidmap passt dbus-user-session ca-certificates curl e2fsprogs)
 
 nft_rules() {
@@ -99,6 +104,15 @@ table inet union {
     type ipv6_addr; flags interval
     elements = { ::1/128, fc00::/7, fe80::/10 }
   }
+  set batch_uids {
+    type uid
+  }
+  set web_connections {
+    type uid; size 65535; flags dynamic
+  }
+  set batch_connections {
+    type uid; size 65535; flags dynamic
+  }
   chain input {
     type filter hook input priority 0; policy drop;
     iifname "lo" accept
@@ -113,6 +127,10 @@ table inet union {
   }
   chain output {
     type filter hook output priority 0; policy accept;
+    # A cap on each app's open connections (a UDP flow counts until it has been idle a while). All of an app's traffic leaves under
+    # its own uid. Over the cap a new connection is refused and the open ones carry on. First, so nothing below accepts past it.
+    meta skuid >= $APP_UID_MIN meta skuid <= $APP_UID_MAX meta skuid != @batch_uids ct state new add @web_connections { meta skuid ct count over $WEB_CONNECTIONS } counter reject
+    meta skuid @batch_uids ct state new add @batch_connections { meta skuid ct count over $BATCH_CONNECTIONS } counter reject
     # Apps may use the platform resolver (it lives on the wire-server address) and nothing else there: the wire server also serves
     # extension and run-command settings.
     meta skuid >= $APP_UID_MIN meta skuid <= $APP_UID_MAX ip daddr $WIRE_SERVER udp dport 53 accept
@@ -124,6 +142,7 @@ table inet union {
     meta skuid != 0 ip daddr $METADATA counter drop
   }
 }
+include "$nft_members/*.nft"
 NFT
 }
 
@@ -206,6 +225,12 @@ EDGE
 }
 
 if [[ $mode == print-edge-config ]]; then edge_config; exit 0; fi
+
+kernel_memory_low() { # kernel_memory_low <unit>: the protection its cgroup really has, in bytes
+  local group
+  group=$(systemctl show -P ControlGroup "$1")
+  [[ -n $group ]] && cat "/sys/fs/cgroup$group/memory.low" 2>/dev/null
+}
 
 # --- helpers: write a file only when its content changes ---------------------------------------------------------------------
 wrote=0   # set to 1 by write_file when it replaced a file; callers reset it before a group of files
@@ -421,6 +446,7 @@ if [[ $mode == apply ]]; then
     changed "packages: ${pre[*]}"
   fi
   # --- firewall ----------------------------------------------------------------------------------------------------------------
+  install -d -m 0755 -o root -g root /etc/union "$nft_members"
   nft_rules | nft -c -f - || die "generated nftables rules do not validate"
   wrote=0
   write_file /etc/nftables.conf 0644 root:root < <(nft_rules)
@@ -489,6 +515,23 @@ HBA
   fi
   systemctl enable postgresql >/dev/null 2>&1 || true
   systemctl start postgresql
+  # Apps may fill the host's memory; Postgres keeps its share. cgroup protection only reaches a service when every slice above it has
+  # it too.
+  wrote=0
+  for unit in system.slice system-postgresql.slice postgresql@.service; do
+    section=Slice
+    if [[ $unit == *.service ]]; then section=Service; fi
+    install -d -m 0755 -o root -g root "/etc/systemd/system/$unit.d"
+    write_file "/etc/systemd/system/$unit.d/union-memory.conf" 0644 root:root < <(printf '# managed by union converge\n[%s]\nMemoryLow=%s\n' "$section" "$POSTGRES_MEMORY")
+  done
+  if ((wrote)); then systemctl daemon-reload; fi
+  # The files cover the next start. A reload does not reach a cgroup that is already running, so set those directly.
+  for unit in system.slice system-postgresql.slice "postgresql@$pgver-main.service"; do
+    if [[ $(kernel_memory_low "$unit") != "$(numfmt --from=iec "$POSTGRES_MEMORY")" ]]; then
+      systemctl set-property --runtime "$unit" "MemoryLow=$POSTGRES_MEMORY"
+      changed "$unit keeps memory for Postgres"
+    fi
+  done
   # Tenant names must not leak between apps: the socket is connectable by every app user, so no role may list roles or databases, and
   # the maintenance databases are closed. Per-app databases are closed by the deploy helper (REVOKE CONNECT FROM PUBLIC).
   for _ in $(seq 1 30); do runuser -u postgres -- psql -qAtc 'select 1' >/dev/null 2>&1 && break; sleep 1; done
@@ -839,6 +882,8 @@ expect "pg_hba has only the generic peer rules" bash -c '[[ $(grep -vcE "^\s*(#|
 # Loopback listeners (the deploy parser, the resolver stub, which ss prints with an interface suffix such as 127.0.0.53%lo) are local to
 # the host and unreachable for app uids; anything else besides 443 is a failure.
 expect "no non-loopback TCP listener besides 443 (listening: ${listeners//$'\n'/ })" bash -c '! grep -vE "^(127(\.[0-9]{1,3}){3}|\[::1\])(%[A-Za-z0-9_.-]+)?:|:443\$" <<<"$1" | grep -q .' _ "$listeners"
+expect "web apps are capped at $WEB_CONNECTIONS connections" grep -q "ct count over $WEB_CONNECTIONS " <<<"$rules"
+expect "batch apps are capped at $BATCH_CONNECTIONS connections" grep -q "ct count over $BATCH_CONNECTIONS " <<<"$rules"
 expect "wire server limited to DNS for app uids" grep -qE "ip daddr $WIRE_SERVER counter packets [0-9]+ bytes [0-9]+ drop" <<<"$rules"
 if [[ -s $tls/origin.crt ]]; then
   end=$(openssl x509 -in "$tls/origin.crt" -noout -enddate | cut -d= -f2)
@@ -862,6 +907,9 @@ if ((deploy_enabled)); then
   expect "the parser listens on loopback only" bash -c '! ss -ltnH | awk "{print \$4}" | grep -E ":8480\$" | grep -vqE "^(127\.0\.0\.1):"'
 fi
 expect "postgresql active" systemctl is-active --quiet postgresql
+for unit in system.slice system-postgresql.slice "postgresql@$pgver-main.service"; do
+  expect "$unit keeps memory for Postgres" test "$(kernel_memory_low "$unit")" = "$(numfmt --from=iec "$POSTGRES_MEMORY")"
+done
 if [[ -n $data_dev || -f $data_flag ]]; then
   for m in "${data_map[@]}"; do
     expect "${m%:*} is on the data disk (if never set up: run once with UNION_DATA_INIT=1)" data_bound "${m%:*}" "${m##*:}"
