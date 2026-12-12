@@ -1,6 +1,6 @@
 # Long-running workers
 
-Status: **partly built.** Steps 1 and 2 of the order of work exist (see below). Step 3 is built apart from the proof against Entra; step 4 is a proposal. [DESIGN.md](DESIGN.md) remains the source of truth for what exists.
+Status: **partly built.** Steps 1 to 3 of the order of work are built (see below); step 4 is deferred. [DESIGN.md](DESIGN.md) remains the source of truth for what exists.
 
 ## Goal
 
@@ -17,11 +17,11 @@ Rules that still hold:
 | # | Topic | Proposal | State |
 |---|---|---|---|
 | 1 | Where workers run | The same VM as everything else | **Decided** |
-| 2 | Access to the app's own Azure resources | The host vouches for the app to Entra (workload federation), through a separate signer service | **Decided** (built; not yet proven against Entra) |
+| 2 | Access to the app's own Azure resources | The host vouches for the app to Entra (workload federation), through a separate signer service | **Decided** (built and proven against Entra) |
 | 3 | Temporary disk space | The data disk, with a hard limit per app | **Decided** |
 | 4 | Sharing CPU, memory and disk speed | A `batch` class that gets more memory and comes second | **Decided** (disk speed not built) |
 | 5 | VM size | Keep the current size | **Decided** |
-| 6 | Outbound address | A second, outbound-only public address for `batch` apps | Open |
+| 6 | Outbound address | A second, outbound-only public address for apps | Deferred |
 | 7 | Connection limits | A per-app cap on connections in both directions | **Decided** (outgoing built) |
 
 ## What an app asks for
@@ -67,12 +67,12 @@ Entra fetches the issuer's public key from a web address, without logging in. Tw
 - They live in their own small storage account, which holds nothing else and allows public read. The platform's main account stays closed to public access.
 - The host's identity has **no** write role there. Only the owner writes. Whoever can change these files can make Entra trust their own key, so this is the one place that must stay out of the host's reach. A check that the host identity holds no role on it belongs in the platform layer's tests.
 - The issuer URL is in every app's federated credential, so it cannot change once apps trust it.
-- Rotation (yearly, or on suspicion): list the new key beside the old one, switch the signer, remove the old key once the longest assertion has expired and Entra's cache has had time to refresh.
+- Rotation (yearly, or on suspicion): list the new key beside the old one, switch the signer, remove the old key once the longest assertion has expired. Entra went on accepting a removed key for between 45 and 60 minutes (see "Proven against Entra").
 
 ### Trust and revocation
 
 - Whoever has root on the VM can act as any opted-in app, until the key is replaced. A leaked key does the same from anywhere, for every app that trusts the issuer. So each app should grant its identity only the roles it needs. On storage, a role without delete rights can usually still overwrite, so turn on versioning or immutability.
-- Revocation, from fastest to slowest: remove the app's role assignment or federated credential in Azure (immediate, one app); stop the signer (access ends within an hour, every app); replace the key (every app, but Entra caches the key list, so it is not instant).
+- Revocation, from fastest to slowest: remove the app's role assignment or federated credential in Azure (immediate, one app); stop the signer (access ends within an hour, every app); replace the key (every app, but Entra caches the key list: allow about two hours, being about an hour of cache and then the hour an access token already issued lasts).
 - An app must use a standard workload-identity credential that rereads the file at each exchange. One that reads it once at start breaks after an hour. The contract check should test this once the feature exists.
 
 ## Disk
@@ -115,7 +115,7 @@ The caps come from the class: modest for `web` (still far above normal use), hig
 
 ## Outbound address
 
-Hosts that an app connects to see the VM's public address, which the edge design otherwise does not advertise. A second address used only for outgoing `batch` traffic, with nothing allowed in on it, avoids that. It is one address for the class, not one per app.
+Hosts that an app connects to see the VM's public address, which the edge design otherwise does not advertise. A second address used only for outgoing traffic, with nothing allowed in on it, would avoid that. **Deferred.** If it is taken up, route every app through it, not only `batch`: one shared address, not one per app.
 
 ## Lifecycle and web UI
 
@@ -135,14 +135,21 @@ All apps share one kernel. Someone who takes over an app and then exploits a ker
 3. The CPU, memory and bandwidth limits take effect on the user slice.
 4. Network throughput through the rootless network helper is good enough.
 5. A container really gets its full stop timeout.
-6. Entra accepts an RS256 assertion from the published issuer, and what its longest assertion lifetime is.
-7. How long Entra caches the key list, to set the rotation window.
-8. A rootless container can read its own token file through the access list, and no other app's uid can.
-9. The host's time sync keeps assertions valid, and the signer fails closed when it does not.
+6. A rootless container can read its own token file through the access list, and no other app's uid can.
+7. The host's time sync keeps assertions valid, and the signer fails closed when it does not.
+
+## Proven against Entra
+
+Observed once, with the host's published issuer and a throwaway identity. Entra does not promise these timings.
+
+- An RS256 assertion from the published issuer is accepted, with lifetimes of 1, 12 and 24 hours (the longest tried). The signer uses one hour.
+- A wrong subject and an altered signature are refused.
+- A newly published key was accepted within 20 seconds.
+- A key removed from the key list was still accepted 45 minutes later and refused 60 minutes later.
 
 ## Order of work
 
 1. Resource classes, connection limits and stop timeout. **Built:** the class with its memory, CPU and open-file limits, the cap on open outgoing connections, the stop timeout and the memory reserved for Postgres. Not yet: limits on disk bandwidth, on new connections per second and on incoming requests, and refusing a deployment that would overcommit memory.
 2. Disk quotas and scratch. **Built.**
-3. Host-vouched access to Azure. **Built:** the signer, the `union.azure` label, the helper's list, the token directory and mount, converge, the contract check's placeholder, tests (including the converge container test, where an app reads its token from inside a rootless container) and the owner's steps ([RUNBOOK.md](RUNBOOK.md), section 14). The platform layer has the separate public-read storage account as an opt-in (nothing is created until the owner sets `issuer_account`, and a test checks that the host has no role on it). **Not done:** the proof against Entra (items 6 and 7 above), which needs a real tenant, the published key and a throwaway identity.
-4. Second outbound address.
+3. Host-vouched access to Azure. **Built:** the signer, the `union.azure` label, the helper's list, the token directory and mount, converge, the contract check's placeholder, tests (including the converge container test, where an app reads its token from inside a rootless container) and the owner's steps ([RUNBOOK.md](RUNBOOK.md), section 14). The platform layer has the separate public-read storage account as an opt-in (nothing is created until the owner sets `issuer_account`, and a test checks that the host has no role on it). The proof against Entra is done (above).
+4. Second outbound address. **Deferred.**
