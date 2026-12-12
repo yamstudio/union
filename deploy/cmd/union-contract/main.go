@@ -244,8 +244,10 @@ func run() int {
 			return 1
 		}
 		ready := false
+		// Ask over TCP: the image first runs a temporary server for initialisation that listens on the socket only, then stops it
+		// and starts the real one. A socket probe can succeed against the first and the next command then finds no server.
 		for i := 0; i < 60 && !ready; i++ {
-			if _, err := r.podman(nil, "exec", pg, "pg_isready", "-q", "-U", "postgres"); err == nil {
+			if _, err := r.podman(nil, "exec", pg, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"); err == nil {
 				ready = true
 			} else {
 				time.Sleep(time.Second)
