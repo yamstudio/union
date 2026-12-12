@@ -130,3 +130,4 @@ Nothing in union is edited, and no list of apps exists: this is private host sta
 - **Origin certificate:** `verify` reports the days left. Sign a new CSR (`openssl req` on the host with the same key, or delete the CSR and let converge write a new one), upload `origin.pem`, run converge. A refused replacement leaves the edge serving the old one.
 - **Client certificate:** repeat section 6 with a new CA, upload the new `client-ca.pem` and the new client certificate, and make the CDN side current first or at the same time; converge swaps `client-ca.pem` the same way as the origin certificate.
 - **Binaries:** a new tag, a reviewer approval, new hashes in the header, converge.
+- **Reboot once after the converge that drops the deploy helper's private `/tmp`** (a host converged before that change): an app user's long-lived podman process may still hold the old, deleted one, and its next deploy or restart then fails with "no such file or directory" until a reboot.
