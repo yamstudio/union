@@ -1194,8 +1194,10 @@ func treeSize(ctx context.Context, root string) (int64, error) {
 	return n, err
 }
 
-// Prune removes every image in the namespace user's store whose id is not in keep, then dangling layers. An image a container uses is
-// never forced out: podman refuses, and the error is ignored.
+// Prune removes every image in the namespace user's store whose id is not in keep. An image a container uses is never forced out:
+// podman refuses, and the error is returned for the caller to note. There is no `podman image prune`: an app's versions usually share
+// one tag, so loading a new one leaves the previous untagged, and pruning untagged images would delete the one a rollback needs. The
+// listing includes untagged images, so the loop already removes every one that is not kept.
 func (s *System) Prune(ctx context.Context, label string, keep []string) error {
 	if err := okLabel(label); err != nil {
 		return err
@@ -1224,9 +1226,6 @@ func (s *System) Prune(ctx context.Context, label string, keep []string) error {
 		if _, err := s.asUser(ctx, a, nil, "podman", "rmi", "--", id); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("podman rmi: %w", err)
 		}
-	}
-	if _, err := s.asUser(ctx, a, nil, "podman", "image", "prune", "--force"); err != nil && firstErr == nil {
-		firstErr = fmt.Errorf("podman prune: %w", err)
 	}
 	return firstErr
 }

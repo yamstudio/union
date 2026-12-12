@@ -55,8 +55,9 @@ for spec in v1:e2eapp v2:e2eapp b1:e2eapp s1:e2eapp z1:e2eapp f1:e2efail; do  # 
   if [[ $v == b1 ]]; then extra=(--label union.class=batch --label union.memory=1024 --label union.stop-timeout=60); fi
   if [[ $v == s1 ]]; then extra=(--label union.scratch=1); fi
   if [[ $v == z1 ]]; then extra=(--label union.azure=true); fi
-  podman build -q --no-cache -t localhost/e2eapp:$v --build-arg VERSION=$v --build-arg LABEL=${spec#*:} $extra -f $here/Containerfile.app $tmp/appctx > /dev/null
-  podman save --format docker-archive localhost/e2eapp:$v | gzip -n > $tmp/blob-$v.tar.gz
+  # Every version carries the same tag, as an app's CI does: loading one takes the tag from the one before it.
+  podman build -q --no-cache -t localhost/e2eapp:ci --build-arg VERSION=$v --build-arg LABEL=${spec#*:} $extra -f $here/Containerfile.app $tmp/appctx > /dev/null
+  podman save --format docker-archive localhost/e2eapp:ci | gzip -n > $tmp/blob-$v.tar.gz
   sha[$v]=$(sha256sum $tmp/blob-$v.tar.gz | cut -d' ' -f1)
   for oid in $oidA $oidB; do cp $tmp/blob-$v.tar.gz $tmp/blobs/$oid/app-$v-${sha[$v]}.tar.gz; done
 done
