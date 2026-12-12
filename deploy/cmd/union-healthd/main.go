@@ -93,6 +93,7 @@ func main() {
 	status := flag.String("status", "/run/union/health", "status file")
 	stateDir := flag.String("state", "/var/lib/union/state", "state directory")
 	dbCap := flag.Int("db-cap-mib", 5120, "one namespace's database size; at the cap its role stops being able to log in (0: no check)")
+	storeCap := flag.Int("store-cap-mib", 3072, "one namespace's image store; from 80% of it on it is reported (0: no check)")
 	dataCap := flag.Int("data-cap-mib", 5120, "one namespace's data directory; over the cap it is reported, and the next deployment refuses (0: no check)")
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -146,7 +147,7 @@ func main() {
 		}
 		checks = append(checks, health.App(l, filepath.Join("/run/apps", l, "app.sock"), rec.Desc.HealthPath, l+"."+cfg.Domain))
 	}
-	if (*dbCap > 0 || *dataCap > 0) && len(names) > 0 {
+	if (*dbCap > 0 || *dataCap > 0 || *storeCap > 0) && len(names) > 0 {
 		sys, err := host.New(host.Defaults(cfg.Domain, host.OSExec{}))
 		if err != nil {
 			log.Error("host", "err", err.Error())
@@ -160,8 +161,22 @@ func main() {
 					checks = append(checks, health.Quota("database size "+l, func(c context.Context) (int64, error) { return sys.DatabaseSize(c, l) },
 						int64(*dbCap)<<20, 0.9, func(c context.Context, hold bool) error { return sys.SetLogin(c, l, !hold) }))
 				}
+				// One walk of the namespace's trees serves both checks.
+				var store, data int64
+				var usageErr error
+				measured := false
+				usage := func(c context.Context) {
+					if !measured {
+						store, data, usageErr = sys.Usage(c, l)
+						measured = true
+					}
+				}
+				if *storeCap > 0 {
+					checks = append(checks, health.Headroom("image store "+l, func(c context.Context) (int64, error) { usage(c); return store, usageErr },
+						int64(*storeCap)<<20, 0.8))
+				}
 				if *dataCap > 0 {
-					checks = append(checks, health.Quota("data size "+l, func(c context.Context) (int64, error) { _, d, err := sys.Usage(c, l); return d, err },
+					checks = append(checks, health.Quota("data size "+l, func(c context.Context) (int64, error) { usage(c); return data, usageErr },
 						int64(*dataCap)<<20, 0.9, func(context.Context, bool) error { return nil }))
 				}
 			}

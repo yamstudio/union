@@ -786,6 +786,16 @@ func TestUsageSumsRegularFilesAndNeverFollowsLinks(t *testing.T) {
 	os.Symlink(filepath.Dir(big), filepath.Join(st, "dirlink"))
 	os.MkdirAll(filepath.Join(cfg.AppsDir, "web-a"), 0o755)
 	os.WriteFile(filepath.Join(cfg.AppsDir, "web-a", "d"), make([]byte, 77), 0o644)
+	// More names for a file add nothing: in the same directory, in another one, and in the data directory.
+	for _, l := range [][2]string{
+		{filepath.Join(st, "a", "b", "f"), filepath.Join(st, "a", "b", "f2")},
+		{filepath.Join(st, "a", "b", "f"), filepath.Join(st, "f3")},
+		{filepath.Join(cfg.AppsDir, "web-a", "d"), filepath.Join(cfg.AppsDir, "web-a", "d2")},
+	} {
+		if err := os.Link(l[0], l[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
 	store, data, err := s.Usage(ctx, "web-a")
 	if err != nil || store != 1024 || data != 77 {
 		t.Fatalf("%d %d %v", store, data, err)
