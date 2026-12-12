@@ -18,6 +18,10 @@
 #   UNION_DEPLOY_SHA256_API / _HELPER / _HEALTHD   expected sha256 of each binary (required when enabled; checked before install)
 #   UNION_DEPLOY_BIN_DIR     local directory holding the three binaries (otherwise read from UNION_EDGE_BLOB_URL/bin/)
 #   UNION_LOGIN_URL, UNION_IDENTITY_ENDPOINT        optional overrides (identity endpoint: loopback or link-local only; test)
+#   Federation signer (optional; needs the deploy service; both are required together, neither is a secret):
+#   UNION_SIGNER_ISSUER      https URL where the owner publishes the signer's public key, without a trailing slash; it is in every app's
+#                            federated credential, so it cannot change once apps trust it
+#   UNION_DEPLOY_SHA256_SIGNER   expected sha256 of the union-signer binary
 set -euo pipefail
 umask 022
 export DEBIAN_FRONTEND=noninteractive
@@ -49,6 +53,8 @@ if [[ -n $blob_url ]]; then
 fi
 dep_tenant=${UNION_DEPLOY_TENANT:-}; dep_aud_uri=${UNION_DEPLOY_AUDIENCE_URI:-}; dep_aud_id=${UNION_DEPLOY_AUDIENCE_ID:-}; images_url=${UNION_IMAGES_URL:-}
 backups_url=${UNION_BACKUPS_URL:-}
+signer_issuer=${UNION_SIGNER_ISSUER:-}
+signer_enabled=0
 login_url=${UNION_LOGIN_URL:-}; imds_ep=${UNION_IDENTITY_ENDPOINT:-}; bin_dir=${UNION_DEPLOY_BIN_DIR:-}
 deploy_enabled=0
 if [[ -n $dep_tenant$dep_aud_uri$dep_aud_id$images_url ]]; then
@@ -61,10 +67,18 @@ if [[ -n $dep_tenant$dep_aud_uri$dep_aud_id$images_url ]]; then
   [[ -z $imds_ep || $imds_ep =~ ^http://(169\.254\.169\.254|127\.0\.0\.1:[0-9]{1,5})(/[a-z0-9/_-]*)?$ ]] || die "UNION_IDENTITY_ENDPOINT must be loopback or link-local"
   [[ -z $bin_dir || $bin_dir =~ ^/[A-Za-z0-9._/-]+$ ]]                      || die "UNION_DEPLOY_BIN_DIR must be an absolute path"
   declare -A dep_sha=([union-deploy-api]=${UNION_DEPLOY_SHA256_API:-} [union-deploy-helper]=${UNION_DEPLOY_SHA256_HELPER:-} [union-healthd]=${UNION_DEPLOY_SHA256_HEALTHD:-})
+  if [[ -n $signer_issuer ]]; then
+    [[ $signer_issuer =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*[A-Za-z0-9._~-])?$ && $signer_issuer != *..* ]] \
+      || die "UNION_SIGNER_ISSUER must be an https URL without a trailing slash"
+    dep_sha[union-signer]=${UNION_DEPLOY_SHA256_SIGNER:-}
+    signer_enabled=1
+  fi
   for b in "${!dep_sha[@]}"; do
     [[ ${dep_sha[$b]} =~ ^[0-9a-f]{64}$ ]] || die "a sha256 for $b is required (UNION_DEPLOY_SHA256_*)"
   done
   deploy_enabled=1
+elif [[ -n $signer_issuer ]]; then
+  die "UNION_SIGNER_ISSUER needs the deploy service (UNION_DEPLOY_* and UNION_IMAGES_URL)"
 fi
 data_dev=${UNION_DATA_DEVICE:-}
 data_init=${UNION_DATA_INIT:-0}
@@ -325,6 +339,7 @@ data_guards() {
   data_guard "$sys/nginx.service.d" "$tls"
   data_guard "$sys/union-deploy-helper.service.d" /var/lib/union /srv/apps /srv/scratch /var/lib/postgresql
   data_guard "$sys/union-deploy-api.service.d" /var/lib/union
+  data_guard "$sys/union-signer.service.d" /var/lib/union
   data_guard "$sys/union-healthd.service.d" /var/lib/union
   data_guard "$sys/union-backup.service.d" /var/lib/union /var/lib/postgresql
   # App units are user units named union-<label>; their managers may not require system mounts, so they only check.
@@ -374,7 +389,7 @@ data_app_uids() { # the namespace uids this host knows
 
 data_stop_writers() {
   local u uid
-  for u in union-healthd.timer union-backup.timer union-healthd.service union-backup.service union-deploy-api.service union-deploy-helper.service; do
+  for u in union-healthd.timer union-backup.timer union-healthd.service union-backup.service union-deploy-api.service union-deploy-helper.service union-signer.service; do
     if systemctl is-active --quiet "$u"; then systemctl stop "$u"; fi
   done
   for uid in $(data_app_uids); do systemctl stop "user@$uid.service"; done
@@ -392,7 +407,7 @@ data_start_writers() {
   for uid in $(data_app_uids); do
     if getent passwd "$uid" >/dev/null; then systemctl start "user@$uid.service"; fi
   done
-  for u in union-deploy-helper.service union-deploy-api.service union-healthd.timer union-backup.timer; do
+  for u in union-deploy-helper.service union-deploy-api.service union-signer.service union-healthd.timer union-backup.timer; do
     if systemctl is-enabled --quiet "$u" 2>/dev/null; then systemctl start "$u"; fi
   done
 }
@@ -538,6 +553,13 @@ if [[ $mode == apply ]]; then
       changed "user $u"
     fi
   done
+  if ((signer_enabled)); then
+    getent group union-fed >/dev/null || { groupadd --system union-fed; changed "group union-fed"; }
+    if ! getent passwd union-fed >/dev/null; then
+      useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin -g union-fed union-fed
+      changed "user union-fed"
+    fi
+  fi
   install -d -m 0755 -o root -g root /opt/union /etc/union /var/lib/union
   install -d -m 0700 -o root -g root /var/lib/union/state
   install -d -m 0755 -o root -g root /srv/apps /srv/scratch
@@ -755,7 +777,7 @@ d /run/union 0755 root root -
 TMPF
     systemd-tmpfiles --create /etc/tmpfiles.d/union.conf
     # Binaries: from a local directory or the platform storage, and only with the sha256 the release names.
-    for b in union-deploy-api union-deploy-helper union-healthd; do
+    for b in "${!dep_sha[@]}"; do
       src=$cand_dir/$b
       if [[ -n $bin_dir ]]; then cp -- "$bin_dir/$b" "$src" || die "binary $b not found in $bin_dir"; else fetch_blob "bin/$b" "$src"; fi
       [[ $(sha256sum "$src" | cut -d' ' -f1) == "${dep_sha[$b]}" ]] || die "binary $b does not match its pinned sha256"
@@ -902,6 +924,76 @@ Persistent=yes
 WantedBy=timers.target
 UNIT
     fi
+    if ((signer_enabled)); then
+      # The federation signer (docs/WORKERS.md). It is its own user and unit, apart from the helper that handles untrusted images: it
+      # holds the one signing key, listens on nothing and has no network at all. It reads the helper's list of opted-in apps and
+      # writes each one's token file into a directory the helper made for it.
+      install -d -m 0700 -o union-fed -g union-fed /var/lib/union/signer
+      install -d -m 0750 -o root -g union-fed /etc/union/azure
+      if [[ ! -e /etc/union/azure/apps.json ]]; then
+        write_file /etc/union/azure/apps.json 0640 root:union-fed <<'LIST'
+{"version":1,"apps":[]}
+LIST
+      fi
+      write_file /etc/tmpfiles.d/union-azure.conf 0644 root:root <<'TMPF'
+# managed by union converge
+d /run/union-azure 0755 root root -
+TMPF
+      systemd-tmpfiles --create /etc/tmpfiles.d/union-azure.conf
+      write_file /etc/union/signer.conf 0644 root:root <<CONF
+# managed by union converge: no secrets
+issuer=$signer_issuer
+CONF
+      # The key is made here, on the host, by the signer's own user, and is never printed: only the public half is, by `jwks`. A key
+      # that already exists is never touched. Losing it costs a new key and a publish, not data (docs/RUNBOOK.md).
+      if [[ ! -e /var/lib/union/signer/current.pem ]]; then
+        runuser -u union-fed -- /opt/union/bin/union-signer init >/dev/null
+        changed "signing key created: publish its public half before any app relies on it (docs/RUNBOOK.md)"
+      fi
+      write_file /etc/systemd/system/union-signer.service 0644 root:root <<'UNIT'
+# managed by union converge
+[Unit]
+Description=union federation signer
+[Service]
+User=union-fed
+Group=union-fed
+ExecStart=/opt/union/bin/union-signer run
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/run/union-azure
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+MemoryMax=32M
+TasksMax=32
+CPUQuota=10%
+[Install]
+WantedBy=multi-user.target
+UNIT
+    fi
     if ((wrote)); then systemctl daemon-reload; fi
     if [[ -n $backups_url ]]; then
       systemctl enable union-backup.timer >/dev/null 2>&1
@@ -913,6 +1005,11 @@ UNIT
       elif ((wrote)); then systemctl restart "$u"; changed "$u restarted"; fi
     done
     systemctl is-active --quiet union-healthd.timer || { systemctl start union-healthd.timer; changed "union-healthd.timer started"; }
+    if ((signer_enabled)); then
+      systemctl enable union-signer.service >/dev/null 2>&1
+      if ! systemctl is-active --quiet union-signer; then systemctl start union-signer; changed "union-signer started"
+      elif ((wrote)); then systemctl restart union-signer; changed "union-signer restarted"; fi
+    fi
   fi
 fi
 
@@ -960,6 +1057,15 @@ if ((deploy_enabled)); then
   expect "the helper socket is root-owned, group union-deploy, mode 660" bash -c '[[ $(stat -c "%U:%G:%a" /run/union/helper.sock) == root:union-deploy:660 ]]'
   expect "the parser is not in the edge group" bash -c '! grep -E "^(Gid|Groups):" /proc/"$(pgrep -o -u union-deploy union-deploy)"/status | grep -qwF "$(getent group union-edge | cut -d: -f3)"'
   expect "the parser does not run as root" bash -c '[[ $(ps -o user:32= -C union-deploy-api) == union-deploy ]]'
+  if ((signer_enabled)); then
+    expect "union-signer active" systemctl is-active --quiet union-signer
+    expect "the signer is a system account, apart from every app uid" bash -c '[[ $(id -u union-fed) -lt 1000 ]]'
+    expect "the signer does not run as root" bash -c 'for _ in 1 2 3 4 5 6 7 8 9 10; do [[ $(ps -o user:32= -p "$(systemctl show -p MainPID --value union-signer)" | tr -d " ") == union-fed ]] && exit 0; sleep 1; done; exit 1'
+    expect "the signer has no network" bash -c '[[ $(systemctl show -p PrivateNetwork --value union-signer) == yes ]]'
+    expect "the signing key is the signer's alone, mode 400" bash -c '[[ $(stat -c "%U:%G:%a" /var/lib/union/signer/current.pem) == union-fed:union-fed:400 ]]'
+    expect "the app list is root's, readable by the signer's group only" bash -c '[[ $(stat -c "%U:%G:%a" /etc/union/azure/apps.json) == root:union-fed:640 ]]'
+    expect "token directories hang from a root-owned directory" bash -c '[[ $(stat -c "%U:%G:%a" /run/union-azure) == root:root:755 ]]'
+  fi
   expect "the parser listens on loopback only" bash -c '! ss -ltnH | awk "{print \$4}" | grep -E ":8480\$" | grep -vqE "^(127\.0\.0\.1):"'
 fi
 expect "postgresql active" systemctl is-active --quiet postgresql

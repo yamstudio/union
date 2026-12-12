@@ -40,20 +40,21 @@ podman save -o $tmp/child.tar $child
 mkdir -p $tmp/bin $tmp/appctx $tmp/blobs
 gover=$(sed -n 's/^toolchain go//p' ${here:h:h}/deploy/go.mod)
 podman run --rm -v ${here:h:h}/deploy:/src:ro,Z -v $tmp/bin:/out:Z -e CGO_ENABLED=0 -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod -w /src \
-  docker.io/library/golang:$gover sh -c 'for c in e2estub e2eapp union-deploy-api union-deploy-helper union-healthd; do go build -o /out/$c ./cmd/$c || exit 1; done' > /dev/null
+  docker.io/library/golang:$gover sh -c 'for c in e2estub e2eapp union-deploy-api union-deploy-helper union-healthd union-signer; do go build -o /out/$c ./cmd/$c || exit 1; done' > /dev/null
 typeset -A binsha
-for b in union-deploy-api union-deploy-helper union-healthd; do binsha[$b]=$(sha256sum $tmp/bin/$b | cut -d' ' -f1); done
+for b in union-deploy-api union-deploy-helper union-healthd union-signer; do binsha[$b]=$(sha256sum $tmp/bin/$b | cut -d' ' -f1); done
 cp $tmp/bin/e2eapp $tmp/appctx/e2eapp
 cp $here/e2e-api.sh $tmp/e2e-api.sh
 oidA=11111111-1111-4111-8111-111111111111
 oidB=22222222-2222-4222-8222-222222222222
 mkdir -p $tmp/blobs/$oidA $tmp/blobs/$oidB
 typeset -A sha
-for spec in v1:e2eapp v2:e2eapp b1:e2eapp s1:e2eapp f1:e2efail; do  # version:label
+for spec in v1:e2eapp v2:e2eapp b1:e2eapp s1:e2eapp z1:e2eapp f1:e2efail; do  # version:label
   v=${spec%%:*}
   extra=()
   if [[ $v == b1 ]]; then extra=(--label union.class=batch --label union.memory=1024 --label union.stop-timeout=60); fi
   if [[ $v == s1 ]]; then extra=(--label union.scratch=1); fi
+  if [[ $v == z1 ]]; then extra=(--label union.azure=true); fi
   podman build -q --no-cache -t localhost/e2eapp:$v --build-arg VERSION=$v --build-arg LABEL=${spec#*:} $extra -f $here/Containerfile.app $tmp/appctx > /dev/null
   podman save --format docker-archive localhost/e2eapp:$v | gzip -n > $tmp/blob-$v.tar.gz
   sha[$v]=$(sha256sum $tmp/blob-$v.tar.gz | cut -d' ' -f1)
@@ -455,6 +456,63 @@ print -- "scratch deploy without quotas: $r"
 check "an app asking for scratch space is refused where it cannot be limited" "[[ '$r' == failed* ]]"
 check "and the running version is untouched" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
 
+# ---- The federation signer: added to a host that already runs the deploy service (docs/WORKERS.md) -------------------------------
+# The upgrade of a live host, and then what it promises: the key is the signer's alone, an app that asks gets a token it can read from
+# inside its rootless container and nobody else can, and an app that stops asking loses it at once.
+issuer=https://keys.example.net/union
+sigenv=(-e UNION_SIGNER_ISSUER=$issuer -e UNION_DEPLOY_SHA256_SIGNER=$binsha[union-signer])
+check "a signer issuer that is not https is refused" "! podman exec $depenv $sigenv -e UNION_SIGNER_ISSUER=http://keys.example.net/union $name bash /ops/bundle.sh > $tmp/g0.txt 2>&1 && grep -q UNION_SIGNER_ISSUER $tmp/g0.txt"
+check "a signer issuer with a trailing slash is refused" "! podman exec $depenv $sigenv -e UNION_SIGNER_ISSUER=$issuer/ $name bash /ops/bundle.sh > $tmp/g1.txt 2>&1 && grep -q UNION_SIGNER_ISSUER $tmp/g1.txt"
+check "a signer without its pinned sha256 is refused" "! podman exec $depenv -e UNION_SIGNER_ISSUER=$issuer $name bash /ops/bundle.sh > $tmp/g2.txt 2>&1 && grep -q 'union-signer' $tmp/g2.txt"
+check "a signer binary that does not match its pinned sha256 is refused" "! podman exec $depenv $sigenv -e UNION_DEPLOY_SHA256_SIGNER=$(printf %064d 0) $name bash /ops/bundle.sh > $tmp/g3.txt 2>&1 && grep -q 'does not match its pinned' $tmp/g3.txt"
+check "an issuer without the deploy service is refused" "! podman exec $sigenv $name bash /ops/bundle.sh > $tmp/g4.txt 2>&1 && grep -q 'needs the deploy service' $tmp/g4.txt"
+depenv+=($sigenv)  # every converge from here on includes the signer
+bundle_dep > $tmp/sig1.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -15 $tmp/sig1.txt >&2; fi
+print -- "---- converge, adding the signer"; grep -E "^(changed|converge|FAIL)" $tmp/sig1.txt | cut -c1-160
+check "converge adds the signer: the binary, a key made on the host, and the unit, and verify passes" "[[ $rc == 0 ]] && grep -q 'changed: /opt/union/bin/union-signer' $tmp/sig1.txt && grep -q 'changed: signing key created' $tmp/sig1.txt && grep -q 'changed: union-signer started' $tmp/sig1.txt && ! grep -q '^FAIL' $tmp/sig1.txt"
+check "converge with the signer again changes nothing" "bundle_dep > $tmp/sig2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/sig2.txt"
+check "the signer runs as its own user, not root" "[[ \"\$(sh 'ps -o user:32= -C union-signer')\" == union-fed ]]"
+check "systemd-analyze rates the signer's sandbox under 1.5" "sh 'systemd-analyze security union-signer.service --no-pager | tail -1' | tee $tmp/sigsec.txt | grep -qE 'exposure level for [^:]*: (0\\.[0-9]|1\\.[0-4]) '"
+print -- "$(<$tmp/sigsec.txt)"
+check "the signing key is the signer's alone: mode 400, unreadable to an app user" "[[ \"\$(sh 'stat -c %U:%G:%a /var/lib/union/signer/current.pem')\" == union-fed:union-fed:400 ]] && ! sh 'runuser -u s1app -- cat /var/lib/union/signer/current.pem'"
+check "the signer's user is a system account, outside the app uid range" "[[ \"\$(sh 'id -u union-fed')\" -lt 1000 ]]"
+sh 'runuser -u union-fed -- /opt/union/bin/union-signer jwks > /tmp/jwks.json 2> /tmp/jwks.err'
+check "the key list the owner publishes holds one RS256 key and nothing private" "sh 'grep -q RS256 /tmp/jwks.json' && ! sh 'grep -qi private /tmp/jwks.json /tmp/jwks.err'"
+check "the key was not created again by the second run" "[[ \"\$(sh 'ls /var/lib/union/signer | wc -l')\" == 1 ]]"
+
+r=$(api deploy a "$(body z1 '{"APP_TENANT":"t-1"}')") || true
+print -- "token-file deploy: $r"
+if [[ $r != healthy* ]]; then
+  print -- "---- the deployment's log"; api call a GET /v1/deployments/${r##* }/log | cut -c1-300 | tail -20
+  print -- "---- the helper's journal"; sh 'journalctl -u union-deploy-helper --no-pager -n 40' | grep 'outcome=failed' | sed 's/.*detail=//' | cut -c1-900
+fi
+check "an app that asks for a token file deploys and is healthy" "[[ '$r' == healthy* ]]"
+applist() { sh 'tr -d " \n" < /etc/union/azure/apps.json' }
+check "it is on the signer's list under its namespace, the deploying identity" "[[ \"\$(applist)\" == '{\"version\":1,\"apps\":[{\"label\":\"e2eapp\",\"oid\":\"$oidA\"}]}' ]]"
+check "its token directory belongs to the signer and carries the app's group" "[[ \"\$(sh 'stat -c %U:%G:%a /run/union-azure/e2eapp')\" == union-fed:e2eapp:2750 ]]"
+for i in {1..40}; do if sh 'test -s /run/union-azure/e2eapp/token'; then break; fi; sleep 1; done
+check "the signer wrote the token within a poll: the signer's file, the app's group, mode 640" "[[ \"\$(sh 'stat -c %U:%G:%a /run/union-azure/e2eapp/token')\" == union-fed:e2eapp:640 ]]"
+r=$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/azure')
+print -- "the token as the app sees it: $r"
+check "inside the rootless container the app reads it: subject is its namespace, issuer the published one, audience Entra's" "[[ '$r' == 'sub=union:$oidA iss=$issuer aud=api://AzureADTokenExchange write=denied' ]]"
+check "the mount is read-only: the app cannot write beside its token" "[[ '$r' == *write=denied ]]"
+check "another user on the host cannot read the token or list the directory" "! sh 'runuser -u s1other -- cat /run/union-azure/e2eapp/token' && ! sh 'runuser -u s1other -- ls /run/union-azure/e2eapp'"
+check "the app's own user can read it" "sh 'runuser -u e2eapp -- cat /run/union-azure/e2eapp/token > /dev/null'"
+check "the app's user cannot replace the token" "! sh 'runuser -u e2eapp -- sh -c \"echo x > /run/union-azure/e2eapp/token\"' && ! sh 'runuser -u e2eapp -- touch /run/union-azure/e2eapp/mine'"
+sh 'rm -f /run/union-azure/e2eapp/token'
+for i in {1..40}; do if sh 'test -s /run/union-azure/e2eapp/token'; then break; fi; sleep 1; done
+check "a token that disappears is written again within a poll" "sh 'test -s /run/union-azure/e2eapp/token'"
+sh 'journalctl -u union-signer --no-pager > /tmp/e2es.log'
+check "the signer's journal audits the write by namespace" "sh 'grep -q \"audit=1 event=token-written ns=$oidA .* outcome=ok\" /tmp/e2es.log'"
+check "and holds no token" "! sh 'grep -q eyJ /tmp/e2es.log'"
+r=$(api deploy a "$(body v2)") || true
+print -- "back to a version that does not ask: $r"
+check "a version that stops asking is healthy" "[[ '$r' == healthy* ]]"
+check "its token directory, and the token in it, are gone at once" "! sh 'test -e /run/union-azure/e2eapp' && ! sh 'test -e /etc/tmpfiles.d/union-e2eapp-azure.conf'"
+check "it is off the signer's list" "[[ \"\$(applist)\" == '{\"version\":1,\"apps\":[]}' ]]"
+check "the app no longer sees a token file" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/azure')\" == 'no token file' ]]"
+
 # Nothing secret in the logs: neither tokens nor the storage token.
 sh 'journalctl -u union-deploy-api -u union-deploy-helper -u e2estub --no-pager > /tmp/e2ed.log'
 check "the audit trail names the namespace, the step and the archive hash for the first deployment" "sh 'grep -q \"audit=1 event=step ns=$oidA job=.* step=switch sha256=${sha[v1]} outcome=ok\" /tmp/e2ed.log'"
@@ -513,9 +571,9 @@ check "a second run changes nothing, with or without init" "dd_run > $tmp/dd3.tx
 sh 'runuser -u e2eapp -- psql -q -h /var/run/postgresql -d e2eapp -c "insert into keepme values (43)"' > /dev/null
 row_after=$(row)
 # The sleep lets systemd notice the unmounts: it reads the mount table asynchronously.
-unmount_all="systemctl stop union-healthd.timer union-backup.timer union-deploy-api union-deploy-helper $manager 'postgresql@*' postgresql nginx
+unmount_all="systemctl stop union-healthd.timer union-backup.timer union-deploy-api union-deploy-helper union-signer $manager 'postgresql@*' postgresql nginx
     for p in $paths; do umount \$p || exit 1; done; sleep 3"
-start_all="systemctl start postgresql union-deploy-helper nginx $manager; sleep 5"
+start_all="systemctl start postgresql union-deploy-helper union-signer nginx $manager; sleep 5"
 sh "$unmount_all" > /dev/null
 sh "$start_all" > /dev/null 2>&1 || true
 check "dropped mounts come back when the services start" "sh '$mounted_all' && sh 'runuser -u postgres -- pg_isready -q' && sh 'systemctl is-active --quiet nginx union-deploy-helper'"
@@ -536,11 +594,11 @@ check "what was written after the move is still there" "[[ '$row_after' == *43* 
 check "the edge runs again" "sh 'systemctl is-active --quiet nginx'"
 # A disk set up by an earlier release: no scratch directory and no quota features. This is the upgrade of a live host.
 # The fstab entry and the unit guard go too, or systemd makes the directory again.
-sh "systemctl stop union-healthd.timer union-backup.timer union-deploy-api union-deploy-helper $manager 'postgresql@*' postgresql nginx
+sh "systemctl stop union-healthd.timer union-backup.timer union-deploy-api union-deploy-helper union-signer $manager 'postgresql@*' postgresql nginx
     umount /srv/scratch && sed -i '\\| /srv/scratch |d' /etc/fstab
     sed -i 's| /srv/scratch||; /=\\/srv\\/scratch\$/d' /etc/systemd/system/union-deploy-helper.service.d/union-data.conf
     systemctl daemon-reload; rmdir /var/lib/union-data/scratch && tune2fs -Q ^prjquota -O ^project $disk > /dev/null
-    systemctl start postgresql union-deploy-helper union-deploy-api nginx $manager union-healthd.timer union-backup.timer; sleep 5" > /dev/null
+    systemctl start postgresql union-deploy-helper union-deploy-api union-signer nginx $manager union-healthd.timer union-backup.timer; sleep 5" > /dev/null
 check "the old-style disk is what the upgrade starts from" "! sh \"$features\" && ! sh 'test -d /var/lib/union-data/scratch'"
 dd_run > $tmp/q1.txt 2>&1 && rc=0 || rc=$?
 if (( rc )); then tail -20 $tmp/q1.txt >&2; fi

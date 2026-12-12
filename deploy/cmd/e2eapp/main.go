@@ -2,11 +2,14 @@
 // /health (200 only when its database check passes and APP_FAIL_HEALTH is unset), /version (APP_VERSION), /whoami (its uid), and, run
 // as the image's migrate executable, applies "migrations" by authenticating to Postgres over the unix socket and writing a marker.
 // For the connection caps, /dial opens many outgoing connections, and `sink ADDR` is the far end that echoes them. With
-// APP_STOP_DELAY set to a number of seconds it takes that long to stop and then writes a marker. Never installed on a host.
+// APP_STOP_DELAY set to a number of seconds it takes that long to stop and then writes a marker. /azure reads the federated token file
+// the platform mounts (it decodes the claims without checking them, and tries to write beside the file). Never installed on a host.
 package main
 
 import (
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -170,6 +173,35 @@ func main() {
 	})
 	mux.HandleFunc("/version", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s host=%s proto=%s", os.Getenv("APP_VERSION"), r.Host, r.Header.Get("X-Forwarded-Proto"))
+	})
+	mux.HandleFunc("/azure", func(w http.ResponseWriter, r *http.Request) {
+		path := os.Getenv("AZURE_FEDERATED_TOKEN_FILE")
+		if path == "" {
+			fmt.Fprint(w, "no token file")
+			return
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			fmt.Fprintf(w, "unreadable: %v", err)
+			return
+		}
+		parts := strings.Split(strings.TrimSpace(string(b)), ".")
+		if len(parts) != 3 {
+			fmt.Fprint(w, "malformed")
+			return
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+		var c map[string]any
+		if err != nil || json.Unmarshal(raw, &c) != nil {
+			fmt.Fprint(w, "malformed claims")
+			return
+		}
+		write := "denied"
+		if f, err := os.Create(filepath.Join(filepath.Dir(path), "mine")); err == nil {
+			f.Close()
+			write = "allowed"
+		}
+		fmt.Fprintf(w, "sub=%v iss=%v aud=%v write=%s", c["sub"], c["iss"], c["aud"], write)
 	})
 	mux.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, "uid=%d", os.Getuid()) })
 	_ = http.Serve(l, mux)

@@ -165,6 +165,50 @@ resource "azurerm_storage_account" "main" {
   }
 }
 
+# The federation signer's public key (WORKERS.md). Entra fetches it without signing in, so this is the one public thing, and it is a
+# separate account so the main one stays closed. Only the owner writes here: nothing in this layer or the identity layer grants the
+# host's identity a role on it (tests/issuer-account.test.zsh checks), because whoever can change the key list decides which key Entra
+# trusts. The owner writes with their own login and a role for the duration (RUNBOOK.md, sections 7 and 14).
+resource "azurerm_storage_account" "issuer" {
+  count = var.issuer_account ? 1 : 0
+
+  name                            = "${var.name}pub"
+  location                        = azurerm_resource_group.main.location
+  resource_group_name             = azurerm_resource_group.main.name
+  account_tier                    = "Standard"
+  account_replication_type        = "LRS"
+  min_tls_version                 = "TLS1_2"
+  https_traffic_only_enabled      = true
+  shared_access_key_enabled       = false
+  default_to_oauth_authentication = true
+  allow_nested_items_to_be_public = true
+
+  blob_properties {
+    versioning_enabled = true
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "azurerm_storage_container" "issuer" {
+  count = var.issuer_account ? 1 : 0
+
+  name                  = "issuer"
+  storage_account_id    = azurerm_storage_account.issuer[0].id
+  container_access_type = "blob"
+}
+
+resource "azurerm_management_lock" "issuer" {
+  count = var.issuer_account ? 1 : 0
+
+  name       = "no-delete"
+  scope      = azurerm_storage_account.issuer[0].id
+  lock_level = "CanNotDelete"
+  notes      = "The issuer URL is in every opted-in app's federated credential and cannot change."
+}
+
 resource "azurerm_storage_container" "images" {
   name                  = "images"
   storage_account_id    = azurerm_storage_account.main.id

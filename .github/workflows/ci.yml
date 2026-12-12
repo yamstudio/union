@@ -65,10 +65,10 @@ jobs:
       # invariants live in the *_test.go files). A failing input is written to testdata/fuzz and fails the job.
       - name: Fuzz the parsers
         run: |
-          for t in request:FuzzParseDeployment descriptor:FuzzScanArchive descriptor:FuzzFromLabels config:FuzzRead ipc:FuzzReadLine; do
+          for t in request:FuzzParseDeployment descriptor:FuzzScanArchive descriptor:FuzzFromLabels config:FuzzRead ipc:FuzzReadLine signer:FuzzDecode signer:FuzzReadIssuer; do
             go test -run='^$' -fuzz="^${t#*:}\$" -fuzztime=20s "./internal/${t%%:*}"
           done
-      # The hosts are arm64: the three binaries must cross-compile, and the same source must build the same bytes (their sha256 is pinned).
+      # The hosts are arm64: the four binaries must cross-compile, and the same source must build the same bytes (their sha256 is pinned).
       - name: Cross-compile for arm64, reproducibly
         working-directory: .
         run: |

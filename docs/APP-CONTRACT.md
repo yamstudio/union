@@ -19,13 +19,14 @@ Every key is a label named `union.<key>`. Anything else under `union.` is refuse
 
 | Key | Required | Meaning |
 |---|---|---|
-| `label` | yes | The hostname label (`<label>.<domain>`) and the unix user. `^[a-z][a-z0-9-]{1,23}$`; not `union`, `deploy`, `www`, `health`, `admin`, `api`, `mail`, `public`, `postgres`, `template0`, `template1`. First deploy claims it for the identity that made it; another identity is refused. |
+| `label` | yes | The hostname label (`<label>.<domain>`) and the unix user. `^[a-z][a-z0-9-]{1,23}$`; not `union`, `union-fed`, `deploy`, `www`, `health`, `admin`, `api`, `mail`, `public`, `postgres`, `template0`, `template1`. First deploy claims it for the identity that made it; another identity is refused. |
 | `database` | yes | `postgres` or `none`. |
 | `port-kind` | no | Only `unix`, which is the contract. |
 | `health-path` | no | Default `/health`. Must answer **200** with no sign-in. `^/[A-Za-z0-9._~/-]{0,64}$`, no `..`, no `//`. A redirect is not healthy. |
 | `class` | no | `web` (default) or `batch`, for an app that works in the background and needs more (section 3). |
 | `memory` | no | MiB, default 256, clamped to the class maximum. |
 | `scratch` | no | GiB of temporary disk space at `/scratch`, clamped to 40. See section 3. |
+| `azure` | no | `true` to get a token file for reaching Azure services as the app's own Entra identity (section 3a). Only `true` or `false`. Refused on a host that has no signer. |
 | `stop-timeout` | no | Seconds the app gets to exit after `SIGTERM` (a deployment, a rollback, a reboot) before it is killed. Default 30, clamped to 90. The running version's own value applies. |
 | `migrate` | no | The migration executable, run once per deployment before the new version starts (see section 5). An absolute path, or a JSON array `["/path","arg",...]` for arguments. |
 | `public-paths` | no | Validated and recorded, **not enforced by union** (see `DESIGN.md` section 3.3). Do not rely on it. |
@@ -40,6 +41,7 @@ Run read-only, all capabilities dropped, no new privileges, memory and process l
 | `APP_DATA` | `/data`, persistent, private to the app. |
 | `APP_SCRATCH` | With `scratch`: `/scratch`, temporary space, private to the app. |
 | `APP_PUBLIC_URL` | `https://<label>.<domain>`: the app's own public address. |
+| `AZURE_FEDERATED_TOKEN_FILE` | With `azure=true`: `/run/azure/token`, read-only (section 3a). |
 | `PGHOST`, `PGUSER`, `PGDATABASE` | With `database=postgres`: the socket directory, the role and the database (both named like the label). No password: authentication is by the kernel's peer uid over the unix socket. |
 | `APP_*`, `ASPNETCORE_*`, `DOTNET_*` | The `env` map of the deployment (section 6). |
 
@@ -57,6 +59,21 @@ The class sets the limits the platform enforces:
 Over the connection cap a new connection is refused and the open ones carry on. A UDP flow counts as a connection until it has been idle for a while (up to a few minutes), and DNS lookups count too.
 
 **Scratch space** is for what the app can rebuild or fetch again. It is never backed up and may be emptied at any time, a restart included; a version that no longer asks for it loses its contents. The size is a hard limit: writing past it fails with "disk quota exceeded". All apps' scratch space together is limited too (45 GiB), and a deployment that would exceed that, or that asks for scratch on a host without disk quotas, is refused. The migration runs without it. `/data` has a hard limit of 5 GiB on such a host. `/scratch` and `/data` are separate mounts, so moving a file between them copies it.
+
+### 3a. Azure access
+
+An app with `azure=true` can use an Azure service (storage, for example) as **its own Entra identity**, with no secret in the image, the environment or the repository. The platform keeps a short-lived signed assertion in `/run/azure/token`; the app exchanges it with Entra for an access token. The design and its limits are in [WORKERS.md](WORKERS.md).
+
+What the app does:
+
+- Use a standard workload-identity credential from the Azure SDK, pointed at that file, that **rereads the file at each exchange**. The assertion is valid for an hour and replaced about every twenty minutes; a client that reads it once at start stops working after an hour.
+- Pass its own client id and tenant id from its own settings (an `APP_*` variable from the deployment's `env`). The platform sets only the file path: `AZURE_*` names cannot be set through `env`.
+- **Retry at start.** The file can be missing for up to about a minute after the first start, after a reboot, or after the signer restarts.
+- Treat the file as read-only. Nothing else in the directory is the app's.
+
+What the app's own Terraform does: add a **federated credential** to the app's identity naming the issuer URL the owner publishes, the subject `union:<the object id of the identity that deploys the app>` (lowercase; not the label) and the audience `api://AzureADTokenExchange`, and grant that identity only the roles it needs. On storage, a role without delete rights can usually still overwrite: turn on versioning or immutability. The issuer URL is union's (ask the owner); it is not in this repository.
+
+What it means for trust: union vouches for who is asking; Entra and the roles decide what that identity may do. Anyone with root on the host can act as any app that has this label until the signing key is replaced, so the roles are the real limit. A version that drops the label loses the file at once. `union-contract` mounts a placeholder token at the same path so the app's startup can be tried before deploying; the placeholder is no use to Entra.
 
 ## 4. Requests arrive from the edge
 
