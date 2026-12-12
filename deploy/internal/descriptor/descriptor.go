@@ -31,6 +31,8 @@ type Descriptor struct {
 	StopSeconds int
 	// ScratchGiB is the size of the temporary disk space the app asked for; zero means none.
 	ScratchGiB int
+	// Azure is set when the app asked for a federated token file, to reach Azure services as its own Entra identity.
+	Azure bool
 }
 
 // Batch reports whether the app asked for the batch class: more memory and connections, and it comes after the web apps.
@@ -73,7 +75,7 @@ const (
 	MaxStopSeconds     = 90
 )
 
-var known = map[string]bool{"label": true, "port-kind": true, "health-path": true, "memory": true, "database": true, "migrate": true, "public-paths": true, "class": true, "stop-timeout": true, "scratch": true}
+var known = map[string]bool{"label": true, "port-kind": true, "health-path": true, "memory": true, "database": true, "migrate": true, "public-paths": true, "class": true, "stop-timeout": true, "scratch": true, "azure": true}
 
 // ErrInvalid wraps every descriptor refusal.
 var ErrInvalid = errors.New("invalid descriptor")
@@ -134,6 +136,16 @@ func FromLabels(labels map[string]string, caps Caps) (Descriptor, error) {
 			return Descriptor{}, bad("scratch")
 		}
 		d.ScratchGiB = min(n, caps.ScratchGiB)
+	}
+	if v, ok := get["azure"]; ok {
+		// Only the two spellings: a value that merely looks like yes (1, True, yes) is a mistake to refuse, not a request to grant.
+		switch v {
+		case "true":
+			d.Azure = true
+		case "false":
+		default:
+			return Descriptor{}, bad("azure")
+		}
 	}
 	if v, ok := get["memory"]; ok {
 		n, err := strconv.Atoi(v)

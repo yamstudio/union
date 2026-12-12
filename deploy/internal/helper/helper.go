@@ -15,6 +15,7 @@ import (
 	"yamstudio.unicorn/deploy/internal/descriptor"
 	"yamstudio.unicorn/deploy/internal/jobs"
 	"yamstudio.unicorn/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/signer"
 	"yamstudio.unicorn/deploy/internal/state"
 )
 
@@ -42,6 +43,10 @@ type System interface {
 	Logs(ctx context.Context, label string) string
 	// ScratchReady fails when the host cannot give an app limited scratch space.
 	ScratchReady(ctx context.Context) error
+	// AzureReady fails when the host has no signer, so cannot give an app a token file. SetAzureApps replaces the list of apps the
+	// signer writes tokens for.
+	AzureReady(ctx context.Context) error
+	SetAzureApps(ctx context.Context, apps []signer.App) error
 }
 
 // Config holds platform limits.
@@ -74,6 +79,9 @@ type Helper struct {
 	locks  map[string]*sync.Mutex
 	bindMu sync.Mutex // the namespace cap and the claim of a new label happen together
 	diskMu sync.Mutex // the scratch total is checked and the record claiming a share saved without another claim in between
+
+	azMu      sync.Mutex        // the signer's list is rebuilt and written by one caller at a time
+	azPending map[string]string // namespace to label, for versions about to start
 }
 
 // steps returns the recorder for one job: every step writes one audit line with the namespace, job, step name and archive hash.
@@ -147,6 +155,12 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 	if step("scan", err) != nil {
 		return err
 	}
+	if d.Azure {
+		// Refused before the label is claimed or anything is changed: an app that needs its token file cannot start without a signer.
+		if err := step("azure", h.Sys.AzureReady(ctx)); err != nil {
+			return fmt.Errorf("azure: %w", err)
+		}
+	}
 	// The label is claimed only after the archive proved to be a valid image of this shape, and before any user exists.
 	if err := step("bind", h.bind(j.NS, d.Label)); err != nil {
 		return err
@@ -190,8 +204,21 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 		}
 	}
 	progress(jobs.Starting, "")
+	// A version that asks is listed before it starts, so its first request for a token finds one. An app that never asked, and is not
+	// asking now, is not touched by any of this.
+	if d.Azure {
+		if err := step("azure", h.azureExpect(ctx, j.NS, d.Label)); err != nil {
+			return fmt.Errorf("azure: %w", err)
+		}
+	}
+	if d.Azure || rec.Desc.Azure {
+		defer func() { _ = h.azureSettle(context.WithoutCancel(ctx), j.NS) }() // whatever happens, the list ends up as the records say
+	}
 	if err := step("switch", h.switchTo(ctx, d, image, j.Request.Env)); err != nil {
 		jobs.Log(ctx, h.Sys.Logs(ctx, d.Label)) // before a restore restarts the unit, so the caller sees why the new image failed
+		if d.Azure {
+			_ = step("azure", h.azureSettle(ctx, j.NS)) // a version that failed is not listed; the one on record, if any, still is
+		}
 		if rec.Current != "" {
 			rerr := h.switchTo(ctx, rec.Desc, rec.Current, rec.Env)
 			if step("restore", rerr) == nil {
@@ -322,8 +349,19 @@ func (h *Helper) rollback(ctx context.Context, j jobs.Job, progress func(jobs.St
 	}
 	step := h.steps(jobs.Job{ID: j.ID, NS: j.NS, Request: request.Deployment{SHA256: rec.PrevSHA}})
 	progress(jobs.Starting, "")
+	if rec.PrevDesc.Azure {
+		if err := step("azure", h.azureExpect(ctx, j.NS, rec.Label)); err != nil {
+			return fmt.Errorf("azure: %w", err)
+		}
+	}
+	if rec.PrevDesc.Azure || rec.Desc.Azure {
+		defer func() { _ = h.azureSettle(context.WithoutCancel(ctx), j.NS) }()
+	}
 	if err := step("switch", h.switchTo(ctx, rec.PrevDesc, rec.Previous, rec.PrevEnv)); err != nil {
 		jobs.Log(ctx, h.Sys.Logs(ctx, rec.Label))
+		if rec.PrevDesc.Azure {
+			_ = step("azure", h.azureSettle(ctx, j.NS))
+		}
 		if step("restore", h.switchTo(ctx, rec.Desc, rec.Current, rec.Env)) == nil {
 			progress(jobs.RolledBack, "current version restored")
 			return nil
@@ -337,6 +375,68 @@ func (h *Helper) rollback(ctx context.Context, j jobs.Job, progress func(jobs.St
 	}
 	progress(jobs.Healthy, "")
 	return nil
+}
+
+// ---- the signer's list ---------------------------------------------------------------------------------------------------------
+
+// azureExpect lists a namespace for the version about to start, before it starts: the list otherwise follows the records, which only
+// change once a version has proven healthy. It stays in force until azureSettle, so another job's rewrite of the list in the meantime
+// cannot drop it. Nothing is ever unlisted early: a version that stops asking leaves the list when it is recorded, and one that fails
+// leaves the list as it was.
+func (h *Helper) azureExpect(ctx context.Context, ns, label string) error {
+	h.azMu.Lock()
+	defer h.azMu.Unlock()
+	if h.azPending == nil {
+		h.azPending = map[string]string{}
+	}
+	h.azPending[ns] = label
+	if err := h.writeAzureLocked(ctx); err != nil {
+		delete(h.azPending, ns) // the version will not start, so nothing may list it later
+		return err
+	}
+	return nil
+}
+
+// azureSettle drops a job's say and rewrites the list from the records alone.
+func (h *Helper) azureSettle(ctx context.Context, ns string) error {
+	h.azMu.Lock()
+	defer h.azMu.Unlock()
+	delete(h.azPending, ns)
+	return h.writeAzureLocked(ctx)
+}
+
+// syncAzure rewrites the list from the records (and whatever jobs are in flight): at start, after a rebuild.
+func (h *Helper) syncAzure(ctx context.Context) error {
+	h.azMu.Lock()
+	defer h.azMu.Unlock()
+	return h.writeAzureLocked(ctx)
+}
+
+// writeAzureLocked builds the list from the records on the data disk, the one source of truth, so it is the same after any sequence
+// of jobs, a failure or a rebuild. An app is listed when the version on record asked for a token file, and was deployed.
+func (h *Helper) writeAzureLocked(ctx context.Context) error {
+	labels, err := h.State.Labels()
+	if err != nil {
+		return err
+	}
+	want := map[string]signer.App{}
+	for label, ns := range labels {
+		rec, ok, err := h.State.Load(ns)
+		if err != nil {
+			return err
+		}
+		if ok && rec.Current != "" && rec.Label == label && rec.Desc.Azure {
+			want[ns] = signer.App{Label: label, OID: ns}
+		}
+	}
+	for ns, label := range h.azPending {
+		want[ns] = signer.App{Label: label, OID: ns}
+	}
+	apps := make([]signer.App, 0, len(want))
+	for _, a := range want {
+		apps = append(apps, a)
+	}
+	return h.Sys.SetAzureApps(ctx, apps)
 }
 
 func (h *Helper) describe(archive string) (descriptor.Descriptor, error) {

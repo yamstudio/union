@@ -18,6 +18,7 @@ import (
 
 	"yamstudio.unicorn/deploy/internal/descriptor"
 	"yamstudio.unicorn/deploy/internal/jobs"
+	"yamstudio.unicorn/deploy/internal/signer"
 )
 
 // fakeExec records every command and simulates the few that change files this package reads back (groupadd, useradd, usermod,
@@ -109,7 +110,7 @@ func (f *fakeExec) has(sub string) bool {
 	return false
 }
 
-func newSys(t *testing.T) (*System, *fakeExec, Config) {
+func newSys(t *testing.T, mods ...func(*Config)) (*System, *fakeExec, Config) {
 	t.Helper()
 	root := t.TempDir()
 	j := func(p string) string { return filepath.Join(root, p) }
@@ -120,6 +121,10 @@ func newSys(t *testing.T) (*System, *fakeExec, Config) {
 	cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile = j("passwd"), j("subuid"), j("subgid")
 	cfg.NftDir, cfg.ScratchDir, cfg.QuotaMount = j("etc/nft.d"), j("scratch"), j("data")
 	cfg.ProbeTimeout, cfg.StartTimeout = 1500*time.Millisecond, time.Second
+	cfg.AzureDir, cfg.AzureListPath = j("run/azure"), j("etc/azure/apps.json") // never the real ones
+	for _, m := range mods {
+		m(&cfg)
+	}
 	for _, d := range []string{"etc/tmpfiles.d", "etc/user", "etc/apps", "srv", "run/apps", "edge.d"} {
 		os.MkdirAll(j(d), 0o755)
 	}
@@ -1304,5 +1309,195 @@ func TestTheOldVersionStopsFirstAndNothingOfItIsLeft(t *testing.T) {
 	unit, _ := os.ReadFile(s.unitPath("web-a"))
 	if !strings.Contains(string(unit), "\nExecStopPost=-/usr/bin/podman rm --force --ignore --time=0 union-web-a\n") {
 		t.Errorf("a container that outlives the stop would keep serving: %s", unit)
+	}
+}
+
+// ---- token files for Azure access -------------------------------------------------------------------------------------------
+
+const signerLine = "union-fed:x:995:995::/nonexistent:/usr/sbin/nologin\n"
+
+func azureDesc(label string) descriptor.Descriptor {
+	d := desc(label)
+	d.Azure = true
+	return d
+}
+
+func TestAnAppThatAsksGetsATokenDirectoryAndAReadOnlyMount(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	appendFile(t, cfg.PasswdFile, signerLine)
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(cfg.AzureDir, "web-a")
+	fx.calls = nil
+	if err := s.Start(ctx, "web-a", image, azureDesc("web-a"), nil); err != nil {
+		t.Fatal(err)
+	}
+	tf, err := os.ReadFile(filepath.Join(cfg.TmpfilesDir, "union-web-a-azure.conf"))
+	if err != nil || !strings.Contains(string(tf), "d "+dir+" 2750 union-fed web-a -\n") {
+		t.Fatalf("tmpfiles entry %q %v", tf, err)
+	}
+	if !fx.has("systemd-tmpfiles --create "+filepath.Join(cfg.TmpfilesDir, "union-web-a-azure.conf")) || !fx.has("install -d -m 0755 -o root -g root "+cfg.AzureDir) {
+		t.Errorf("%v", fx.calls)
+	}
+	// The directory exists before the app is (re)started, and after the old version has stopped.
+	if stop, mk, restart := fx.index("systemctl --user stop"), fx.index("systemd-tmpfiles --create "+filepath.Join(cfg.TmpfilesDir, "union-web-a-azure")), fx.index("systemctl --user restart"); !(stop < mk && mk < restart) {
+		t.Errorf("order: stop %d, token dir %d, restart %d", stop, mk, restart)
+	}
+	unit, _ := os.ReadFile(s.unitPath("web-a"))
+	for _, want := range []string{"--volume=" + dir + ":/run/azure:ro", "--env=AZURE_FEDERATED_TOKEN_FILE=/run/azure/token"} {
+		if !strings.Contains(string(unit), want) {
+			t.Errorf("unit lacks %q", want)
+		}
+	}
+	// The app's own settings cannot name the file: only the platform sets it, and the env check refuses a key like it.
+	if err := s.Start(ctx, "web-a", image, azureDesc("web-a"), map[string]string{"AZURE_FEDERATED_TOKEN_FILE": "/data/x"}); err == nil {
+		t.Error("the app could set the token file path")
+	}
+}
+
+func TestAnAppThatStopsAskingLosesTheDirectoryAndItsToken(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	appendFile(t, cfg.PasswdFile, signerLine)
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(ctx, "web-a", image, azureDesc("web-a"), nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(cfg.AzureDir, "web-a")
+	if err := os.MkdirAll(dir, 0o750); err != nil { // the signer's side: the real tmpfiles run is faked
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "token"), []byte("x"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(cfg.AzureDir, "web-b")
+	if err := os.MkdirAll(other, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	fx.calls = nil
+	if err := s.Start(ctx, "web-a", image, desc("web-a"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Error("the token directory is still there")
+	}
+	if _, err := os.Stat(filepath.Join(cfg.TmpfilesDir, "union-web-a-azure.conf")); !os.IsNotExist(err) {
+		t.Error("the tmpfiles entry is still there, so the directory would return at boot")
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Error("another app's directory was removed")
+	}
+	unit, _ := os.ReadFile(s.unitPath("web-a"))
+	if strings.Contains(string(unit), "azure") || strings.Contains(string(unit), "AZURE") {
+		t.Errorf("the unit still mentions Azure:\n%s", unit)
+	}
+	// An app that never asked is not troubled either way.
+	if err := s.Start(ctx, "web-a", image, desc("web-a"), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAHostWithoutASignerRefusesBeforeChangingAnything(t *testing.T) {
+	s, fx, cfg := newSys(t) // no signer user in passwd
+	ctx := context.Background()
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
+		t.Fatal(err)
+	}
+	fx.calls = nil
+	if err := s.Start(ctx, "web-a", image, azureDesc("web-a"), nil); !errors.Is(err, ErrNoAzure) {
+		t.Fatalf("%v", err)
+	}
+	if fx.has("restart") || fx.has("tmpfiles") {
+		t.Errorf("%v", fx.calls)
+	}
+	if _, err := os.Stat(s.unitPath("web-a")); !os.IsNotExist(err) {
+		t.Error("a unit was written")
+	}
+	if err := s.AzureReady(ctx); !errors.Is(err, ErrNoAzure) {
+		t.Errorf("ready: %v", err)
+	}
+	// An app that does not ask runs as before.
+	if err := s.Start(ctx, "web-a", image, desc("web-a"), nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = cfg
+}
+
+func TestTheSignersUserCannotBeANamespaceAccount(t *testing.T) {
+	s, _, cfg := newSys(t)
+	appendFile(t, cfg.PasswdFile, "union-fed:x:20500:20500::/home/union-fed:/bin/bash\n")
+	if err := s.AzureReady(context.Background()); err == nil || errors.Is(err, ErrNoAzure) {
+		t.Fatalf("a namespace uid was taken for the signer: %v", err)
+	}
+}
+
+func TestTheMigrationGetsNoTokenFile(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	appendFile(t, cfg.PasswdFile, signerLine)
+	if err := s.EnsureUser(ctx, "web-a"); err != nil {
+		t.Fatal(err)
+	}
+	fx.calls = nil
+	if err := s.Migrate(ctx, "web-a", image, azureDesc("web-a"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if fx.has("/run/azure") || fx.has("AZURE_") {
+		t.Errorf("%v", fx.calls)
+	}
+}
+
+func TestTheSignersListIsWrittenAsRootsFileWithTheSignersGroup(t *testing.T) {
+	s, fx, cfg := newSys(t)
+	ctx := context.Background()
+	oid := "11111111-1111-4111-8111-111111111111"
+	// No signer: an empty list is nothing to do, a list with an app is an error.
+	if err := s.SetAzureApps(ctx, nil); err != nil {
+		t.Fatalf("empty list on a host without a signer: %v", err)
+	}
+	if err := s.SetAzureApps(ctx, []signer.App{{Label: "web-a", OID: oid}}); !errors.Is(err, ErrNoAzure) {
+		t.Fatalf("%v", err)
+	}
+	appendFile(t, cfg.PasswdFile, signerLine)
+	if err := os.MkdirAll(filepath.Dir(cfg.AzureListPath), 0o750); err != nil { // `install -d` is faked
+		t.Fatal(err)
+	}
+	if err := s.SetAzureApps(ctx, []signer.App{{Label: "web-a", OID: oid}}); err != nil {
+		t.Fatal(err)
+	}
+	if !fx.has("install -d -m 0750 -o root -g union-fed " + filepath.Dir(cfg.AzureListPath)) {
+		t.Errorf("%v", fx.calls)
+	}
+	var owned bool
+	for _, c := range fx.chowns {
+		owned = owned || strings.HasSuffix(c, " 0 995")
+	}
+	if !owned {
+		t.Errorf("the list was not given to root with the signer's group: %v", fx.chowns)
+	}
+	apps, err := signer.ReadList(cfg.AzureListPath, os.Geteuid())
+	if err != nil || len(apps) != 1 || apps[0].Label != "web-a" || apps[0].OID != oid {
+		t.Fatalf("%v %v", apps, err)
+	}
+}
+
+func TestNewRefusesABadSignerUserOrPath(t *testing.T) {
+	_, _, cfg := newSys(t)
+	cfg.AzureUser = "Union Fed"
+	if _, err := New(cfg); err == nil {
+		t.Error("a bad signer user was accepted")
+	}
+	cfg.AzureUser = "union-fed"
+	cfg.AzureDir = "relative/run"
+	if _, err := New(cfg); err == nil {
+		t.Error("a relative token directory was accepted")
+	}
+	cfg.AzureDir = ""
+	if _, err := New(cfg); err != nil {
+		t.Errorf("no token directory means no signer, which is allowed: %v", err)
 	}
 }

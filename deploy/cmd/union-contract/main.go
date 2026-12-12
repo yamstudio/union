@@ -136,7 +136,7 @@ func run() int {
 	if d.Batch() {
 		class = descriptor.ClassBatch
 	}
-	pass("descriptor: label %q, class %s, database %s, memory %d MiB, health %s, stop timeout %d s, scratch %d GiB", d.Label, class, d.Database, d.MemoryMiB, d.HealthPath, d.StopTimeout(), d.ScratchGiB)
+	pass("descriptor: label %q, class %s, database %s, memory %d MiB, health %s, stop timeout %d s, scratch %d GiB, token file %t", d.Label, class, d.Database, d.MemoryMiB, d.HealthPath, d.StopTimeout(), d.ScratchGiB, d.Azure)
 	env, err := readEnvFile(*envFile)
 	if err == nil {
 		err = request.ValidEnv(env)
@@ -158,6 +158,7 @@ func run() int {
 	cfg := host.Defaults("example.com", host.OSExec{})
 	cfg.AppsDir, cfg.RunDir, cfg.PGSocketDir = filepath.Join(tmp, "apps"), filepath.Join(tmp, "run"), filepath.Join(tmp, "pg")
 	cfg.ScratchDir = filepath.Join(tmp, "scratch")
+	cfg.AzureDir = filepath.Join(tmp, "azure")
 	cfg.ProbeTimeout = *timeout
 	sys, err := host.New(cfg)
 	if err != nil {
@@ -170,6 +171,20 @@ func run() int {
 			return 1
 		}
 		_ = os.Chmod(p, 0o777) // the invoking user stands in for the namespace user; the database container needs the socket directory too
+	}
+	if d.Azure {
+		// On a host the signer writes a real assertion here. This one is a placeholder: it lets the app start and read the file at the
+		// path the platform gives it, and it is no use to Entra, so exchanging it fails as it should off the platform.
+		dir := filepath.Join(cfg.AzureDir, d.Label)
+		if err := os.MkdirAll(dir, 0o777); err != nil {
+			failf("%v", err)
+			return 1
+		}
+		_ = os.Chmod(dir, 0o777)
+		if err := os.WriteFile(filepath.Join(dir, "token"), []byte("placeholder-not-a-real-assertion\n"), 0o644); err != nil {
+			failf("%v", err)
+			return 1
+		}
 	}
 	var envBytes bytes.Buffer
 	for k, v := range env {

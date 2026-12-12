@@ -61,7 +61,7 @@ func TestTheListRefusesAnythingMalformed(t *testing.T) {
 func TestWriteListThenReadListChecksWhoOwnsAndWhoCanWriteIt(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "apps.json")
-	if err := WriteList(p, []App{{"alpha", testOID}}, -1, -1); err != nil {
+	if err := WriteList(p, []App{{"alpha", testOID}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o640 {
@@ -104,7 +104,7 @@ func TestWriteListThenReadListChecksWhoOwnsAndWhoCanWriteIt(t *testing.T) {
 		t.Error("read an oversized list")
 	}
 	// Writing replaces the list whole, and leaves no temporary file.
-	if err := WriteList(p, []App{{"beta", testOID2}}, -1, -1); err != nil {
+	if err := WriteList(p, []App{{"beta", testOID2}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if apps, err := ReadList(p, me); err != nil || len(apps) != 1 || apps[0].Label != "beta" {
@@ -115,7 +115,7 @@ func TestWriteListThenReadListChecksWhoOwnsAndWhoCanWriteIt(t *testing.T) {
 			t.Errorf("left %s behind", e)
 		}
 	}
-	if err := WriteList(p, []App{{"Bad", testOID}}, -1, -1); err == nil {
+	if err := WriteList(p, []App{{"Bad", testOID}}, nil); err == nil {
 		t.Error("wrote an invalid list")
 	}
 }

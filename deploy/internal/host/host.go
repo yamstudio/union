@@ -19,11 +19,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"yamstudio.unicorn/deploy/internal/descriptor"
 	"yamstudio.unicorn/deploy/internal/jobs"
 	"yamstudio.unicorn/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/signer"
 )
 
 // Cmd is one command: a program and its argument list. There is no shell anywhere in this package.
@@ -50,23 +52,26 @@ type Config struct {
 	KeepDumps      int // pre-migration dumps kept per namespace
 	DataQuotaMiB   int // hard limit on one namespace's data directory, where the disk can enforce it
 
-	AppsDir     string // /srv/apps: per-namespace data directories
-	ScratchDir  string // /srv/scratch: per-namespace temporary space, on the data disk, never backed up
-	QuotaMount  string // /var/lib/union-data: the data disk's mount; disk limits apply when it is mounted with project quotas
-	RunDir      string // /run/apps: per-namespace socket directories (recreated at boot by tmpfiles.d)
-	ConfDir     string // /etc/union/apps: per-namespace environment files, root-owned
-	UnitDir     string // /etc/systemd/user: unit files read by every user manager
-	TmpfilesDir string // /etc/tmpfiles.d
-	NftDir      string // /etc/union/nft.d: set members the firewall includes (converge's rules), so they survive a reload and a reboot
-	EdgeDir     string // /etc/union/edge.d
-	DumpDir     string // pre-migration dumps, root only, on the data disk
-	UIDDir      string // label to uid records, root only, on the data disk: a rebuilt OS disk gives every label its old uid back
-	PGSocketDir string // /var/run/postgresql
-	PasswdFile  string // /etc/passwd
-	SubUIDFile  string // /etc/subuid
-	SubGIDFile  string // /etc/subgid
-	HomeRoot    string // /home
-	UserRunRoot string // /run/user
+	AppsDir       string // /srv/apps: per-namespace data directories
+	ScratchDir    string // /srv/scratch: per-namespace temporary space, on the data disk, never backed up
+	QuotaMount    string // /var/lib/union-data: the data disk's mount; disk limits apply when it is mounted with project quotas
+	RunDir        string // /run/apps: per-namespace socket directories (recreated at boot by tmpfiles.d)
+	ConfDir       string // /etc/union/apps: per-namespace environment files, root-owned
+	UnitDir       string // /etc/systemd/user: unit files read by every user manager
+	TmpfilesDir   string // /etc/tmpfiles.d
+	NftDir        string // /etc/union/nft.d: set members the firewall includes (converge's rules), so they survive a reload and a reboot
+	AzureDir      string // /run/union-azure: one token directory per app that asked for one (recreated at boot by tmpfiles.d)
+	AzureUser     string // union-fed: the signer's user, which owns each token directory; a host without it has no signer
+	AzureListPath string // /etc/union/azure/apps.json: the apps the signer writes tokens for, root's file with the signer's group
+	EdgeDir       string // /etc/union/edge.d
+	DumpDir       string // pre-migration dumps, root only, on the data disk
+	UIDDir        string // label to uid records, root only, on the data disk: a rebuilt OS disk gives every label its old uid back
+	PGSocketDir   string // /var/run/postgresql
+	PasswdFile    string // /etc/passwd
+	SubUIDFile    string // /etc/subuid
+	SubGIDFile    string // /etc/subgid
+	HomeRoot      string // /home
+	UserRunRoot   string // /run/user
 
 	StorageDriver string // "" for the distro default, "vfs" in the nested container test
 	EdgeGroup     string // group that may connect to app sockets
@@ -85,6 +90,7 @@ func Defaults(domain string, ex Exec) Config {
 		Domain: domain, UIDMin: 20000, UIDMax: 29999, SubIDBase: 1_000_000, SubIDSize: 65536, PidsLimit: 256, KeepDumps: 3, DataQuotaMiB: 5120,
 		AppsDir: "/srv/apps", RunDir: "/run/apps", ConfDir: "/etc/union/apps", UnitDir: "/etc/systemd/user", TmpfilesDir: "/etc/tmpfiles.d",
 		NftDir: "/etc/union/nft.d", ScratchDir: "/srv/scratch", QuotaMount: "/var/lib/union-data",
+		AzureDir: "/run/union-azure", AzureUser: "union-fed", AzureListPath: "/etc/union/azure/apps.json",
 		EdgeDir: "/etc/union/edge.d", DumpDir: "/var/lib/union/dumps", UIDDir: "/var/lib/union/uids", PGSocketDir: "/var/run/postgresql",
 		PasswdFile: "/etc/passwd", SubUIDFile: "/etc/subuid", SubGIDFile: "/etc/subgid", HomeRoot: "/home", UserRunRoot: "/run/user",
 		EdgeGroup: "union-edge", ProbeTimeout: 60 * time.Second, StartTimeout: 30 * time.Second, MigrateLimit: 10 * time.Minute,
@@ -115,6 +121,14 @@ func New(cfg Config) (*System, error) {
 		return nil, errors.New("host: limits")
 	case !groupRE.MatchString(cfg.EdgeGroup):
 		return nil, errors.New("host: edge group")
+	}
+	if !groupRE.MatchString(cfg.AzureUser) {
+		return nil, errors.New("host: signer user")
+	}
+	for _, p := range []string{cfg.AzureDir, cfg.AzureListPath} {
+		if p != "" && (!filepath.IsAbs(p) || p != filepath.Clean(p) || strings.ContainsAny(p, " \t\n\"'\\$%;")) {
+			return nil, errors.New("host: path")
+		}
 	}
 	for _, p := range []string{cfg.AppsDir, cfg.RunDir, cfg.ConfDir, cfg.UnitDir, cfg.TmpfilesDir, cfg.NftDir, cfg.ScratchDir, cfg.QuotaMount, cfg.EdgeDir, cfg.DumpDir, cfg.UIDDir, cfg.PGSocketDir, cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile, cfg.HomeRoot, cfg.UserRunRoot} {
 		if !filepath.IsAbs(p) || p != filepath.Clean(p) || strings.ContainsAny(p, " \t\n\"'\\$%;") {
@@ -674,6 +688,13 @@ func (s *System) containerArgs(label, image string, d descriptor.Descriptor, env
 	if d.ScratchGiB > 0 {
 		a = append(a, "--volume="+filepath.Join(s.cfg.ScratchDir, label)+":/scratch:rw", "--env=APP_SCRATCH=/scratch")
 	}
+	if d.Azure {
+		if s.cfg.AzureDir == "" {
+			return nil, invalid("azure")
+		}
+		// The directory holds one file, the token, which the signer replaces by rename; the app may read it and nothing else.
+		a = append(a, "--volume="+filepath.Join(s.cfg.AzureDir, label)+":/run/azure:ro", "--env=AZURE_FEDERATED_TOKEN_FILE=/run/azure/token")
+	}
 	if d.Batch() {
 		a = append(a, "--oom-score-adj="+strconv.Itoa(batchOOMScore)) // when the host runs out of memory, batch goes first
 	}
@@ -733,6 +754,7 @@ func (s *System) Migrate(ctx context.Context, label, image string, d descriptor.
 	// A migration gets no scratch space: it runs before the new version's storage is set up, and has nothing temporary to keep.
 	md := d
 	md.ScratchGiB = 0
+	md.Azure = false // nor a token: a migration works on the database and needs nothing from Azure
 	ca, err := s.containerArgs(label, image, md, envFile)
 	if err != nil {
 		return err
@@ -939,6 +961,112 @@ func (s *System) setQuota(ctx context.Context, id int, kib int64, inodes int) er
 }
 
 // halt stops the namespace's service if it is running.
+// ---- token files for Azure access ---------------------------------------------------------------------------------------------
+
+// ErrNoAzure refuses an app that asks for a token file on a host that has no signer.
+var ErrNoAzure = errors.New("host: this host has no signer, so it cannot give an app a token file")
+
+// signerAccount finds the signer's user. It must be a system account, outside the namespace uid range, so that no label can stand in
+// for it. A host without the user (or without the paths) has no signer.
+func (s *System) signerAccount() (account, error) {
+	if s.cfg.AzureDir == "" || s.cfg.AzureListPath == "" {
+		return account{}, ErrNoAzure
+	}
+	as, err := s.accounts()
+	if err != nil {
+		return account{}, err
+	}
+	for _, a := range as {
+		if a.name == s.cfg.AzureUser {
+			if a.uid < 1 || (a.uid >= s.cfg.UIDMin && a.uid <= s.cfg.UIDMax) || a.gid < 1 {
+				return account{}, errors.New("host: the signer's user is not a system account")
+			}
+			return a, nil
+		}
+	}
+	return account{}, ErrNoAzure
+}
+
+// AzureReady fails when the host cannot give an app a token file.
+func (s *System) AzureReady(ctx context.Context) error {
+	_, err := s.signerAccount()
+	return err
+}
+
+// SetAzureApps replaces the list of apps the signer writes tokens for. The file is root's and readable by the signer's group only.
+func (s *System) SetAzureApps(ctx context.Context, apps []signer.App) error {
+	sa, err := s.signerAccount()
+	if err != nil {
+		if errors.Is(err, ErrNoAzure) && len(apps) == 0 {
+			return nil // nothing to list on a host that has no signer
+		}
+		return err
+	}
+	if _, err := s.run(ctx, "install", "-d", "-m", "0750", "-o", "root", "-g", s.cfg.AzureUser, filepath.Dir(s.cfg.AzureListPath)); err != nil {
+		return fmt.Errorf("azure list dir: %w", err)
+	}
+	if s.azureListIsCurrent(apps, sa) {
+		return nil
+	}
+	return signer.WriteList(s.cfg.AzureListPath, apps, func(tmp string) error { return s.cfg.Chown(tmp, 0, sa.gid) })
+}
+
+// azureListIsCurrent reports whether the list file already says exactly this, with the owner, group and mode it should have, so a
+// pass that changes nothing writes nothing.
+func (s *System) azureListIsCurrent(apps []signer.App, sa account) bool {
+	want, err := signer.Encode(apps)
+	if err != nil {
+		return false
+	}
+	f, err := os.OpenFile(s.cfg.AzureListPath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0o640 {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != 0 || int(st.Gid) != sa.gid {
+		return false
+	}
+	have, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	return err == nil && bytes.Equal(bytes.TrimSuffix(have, []byte("\n")), want)
+}
+
+// applyAzure gives the app its token directory, or takes it away. The directory belongs to the signer and carries the app's group
+// (setgid, mode 2750): the signer writes the token in it, the app reads it, and neither can change the other's side. It is made by a
+// root-owned tmpfiles.d entry, so it comes back at boot before the app starts. An app that no longer asks has the entry and the
+// directory, with whatever token it holds, removed at once.
+func (s *System) applyAzure(ctx context.Context, a account, d descriptor.Descriptor) error {
+	tf := filepath.Join(s.cfg.TmpfilesDir, "union-"+a.name+"-azure.conf")
+	dir := filepath.Join(s.cfg.AzureDir, a.name)
+	if !d.Azure {
+		if err := os.Remove(tf); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if s.cfg.AzureDir == "" {
+			return nil
+		}
+		return os.RemoveAll(dir) // never follows a link
+	}
+	if _, err := s.signerAccount(); err != nil {
+		return err
+	}
+	if _, err := s.run(ctx, "install", "-d", "-m", "0755", "-o", "root", "-g", "root", s.cfg.AzureDir); err != nil {
+		return fmt.Errorf("azure dir: %w", err)
+	}
+	line := fmt.Sprintf("# managed by union\nd %s 2750 %s %s -\n", dir, s.cfg.AzureUser, a.name)
+	if err := writeIfChanged(tf, []byte(line), 0o644); err != nil {
+		return err
+	}
+	if _, err := s.run(ctx, "systemd-tmpfiles", "--create", tf); err != nil {
+		return fmt.Errorf("azure tmpfiles: %w", err)
+	}
+	return nil
+}
+
 func (s *System) halt(ctx context.Context, a account) error {
 	if !s.Active(ctx, a.name) {
 		return nil
@@ -965,6 +1093,11 @@ func (s *System) Start(ctx context.Context, label, image string, d descriptor.De
 	a, found, err := s.lookup(label)
 	if err != nil || !found {
 		return errors.New("host: no such user")
+	}
+	if d.Azure {
+		if _, err := s.signerAccount(); err != nil {
+			return err // before anything changes
+		}
 	}
 	envFile, err := s.writeEnv(a, ".env", env)
 	if err != nil {
@@ -995,6 +1128,9 @@ func (s *System) Start(ctx context.Context, label, image string, d descriptor.De
 	unit := "union-" + label + ".service"
 	// The running version stops before the new unit is loaded, so it gets the stop timeout it asked for, not the new version's.
 	if err := s.halt(ctx, a); err != nil {
+		return err
+	}
+	if err := s.applyAzure(ctx, a, d); err != nil {
 		return err
 	}
 	if _, err := s.asUser(ctx, a, nil, "systemctl", "--user", "daemon-reload"); err != nil {

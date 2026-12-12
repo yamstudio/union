@@ -86,9 +86,10 @@ func Decode(data []byte) ([]App, error) {
 	return l.Apps, nil
 }
 
-// WriteList writes the list atomically for the signer to read: root-owned, readable by the signer's group only. uid and gid are given
-// to chown (a negative value leaves that one alone; tests do not run as root).
-func WriteList(path string, apps []App, uid, gid int) error {
+// WriteList writes the list atomically for the signer to read, mode 0640. chown, if set, gives the new file its owner and group
+// before it is put in place (the helper makes it root's, with the signer's group), so there is never a moment when the file exists
+// with the wrong ones.
+func WriteList(path string, apps []App, chown func(tmp string) error) error {
 	data, err := Encode(apps)
 	if err != nil {
 		return err
@@ -103,8 +104,8 @@ func WriteList(path string, apps []App, uid, gid int) error {
 		tmp.Close()
 		return err
 	}
-	if uid >= 0 || gid >= 0 {
-		if err := tmp.Chown(uid, gid); err != nil {
+	if chown != nil {
+		if err := chown(tmp.Name()); err != nil {
 			tmp.Close()
 			return err
 		}

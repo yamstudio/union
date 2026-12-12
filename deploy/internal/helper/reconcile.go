@@ -29,6 +29,10 @@ func (h *Helper) Reconcile(ctx context.Context) error {
 	}
 	sort.Strings(labelNames)
 	var errs []error
+	// The signer's list first, so a token is waiting when an app comes up (it is rebuilt from the records, never trusted from before).
+	if err := h.syncAzure(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("reconcile azure list: %w", err))
+	}
 	for _, l := range labelNames {
 		if err := h.reconcileOne(ctx, labels[l], l); err != nil {
 			errs = append(errs, fmt.Errorf("reconcile %s: %w", l, err))

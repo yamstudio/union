@@ -70,6 +70,19 @@ func TestScratch(t *testing.T) {
 	}
 }
 
+func TestAzure(t *testing.T) {
+	for in, want := range map[string]bool{"true": true, "false": false} {
+		l := good()
+		l["union.azure"] = in
+		if d, err := FromLabels(l, testCaps); err != nil || d.Azure != want {
+			t.Errorf("%s: %+v %v", in, d, err)
+		}
+	}
+	if d, err := FromLabels(good(), testCaps); err != nil || d.Azure {
+		t.Fatalf("an image without the label gets no token file: %+v %v", d, err)
+	}
+}
+
 func TestRefuses(t *testing.T) {
 	mod := func(k, v string) map[string]string {
 		m := good()
@@ -97,6 +110,10 @@ func TestRefuses(t *testing.T) {
 		"stop timeout zero":    mod("union.stop-timeout", "0"),
 		"stop timeout text":    mod("union.stop-timeout", "30s"),
 		"stop timeout huge":    mod("union.stop-timeout", "99999999"),
+		"azure yes":            mod("union.azure", "yes"),
+		"azure one":            mod("union.azure", "1"),
+		"azure capitalised":    mod("union.azure", "True"),
+		"azure empty":          mod("union.azure", ""),
 		"scratch zero":         mod("union.scratch", "0"),
 		"scratch with a unit":  mod("union.scratch", "40G"),
 		"migrate relative":     mod("union.migrate", "app/migrate"),
