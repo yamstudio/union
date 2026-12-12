@@ -99,6 +99,6 @@ jobs:
           az login --service-principal -u "$CLIENT_ID" -t "$TENANT_ID" --federated-token "$jwt" --allow-no-subscriptions >/dev/null
           cd "$RUNNER_TEMP/out"
           sha256sum -c SHA256SUMS
-          for b in union-deploy-api union-deploy-helper union-healthd; do
+          for b in union-deploy-api union-deploy-helper union-healthd union-signer; do
             az storage blob upload --auth-mode login --account-name "$ACCOUNT" --container-name edge --name "bin/$b" --file "$b" --overwrite true --only-show-errors
           done

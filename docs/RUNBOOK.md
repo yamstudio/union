@@ -32,21 +32,21 @@ The storage account name is `<name>stg` and fails the apply if the name is taken
 
 1. In the repository settings create the `release` environment with the owner as required reviewer.
 2. Set three variables **on the environment** (not the repository): `PUBLISH_CLIENT_ID`, `PUBLISH_TENANT_ID`, `PUBLISH_ACCOUNT`, from the identity layer's outputs `publisher_client_id`, `tenant_id` and `publisher_account_name`.
-3. Publish a release with a `v*` tag on a commit on `master` (only admins can create the tag). The workflow builds the three arm64 binaries and prints their sha256 values; the `publish` job waits for the reviewer, then uploads to `bin/` in the `edge` container.
-4. Read the three `UNION_DEPLOY_SHA256_*` values from the run's log (the build is reproducible: the same source gives the same values).
+3. Publish a release with a `v*` tag on a commit on `master` (only admins can create the tag). The workflow builds the four arm64 binaries and prints their sha256 values; the `publish` job waits for the reviewer, then uploads to `bin/` in the `edge` container.
+4. Read the `UNION_DEPLOY_SHA256_*` values (API, HELPER, HEALTHD and SIGNER) from the run's log (the build is reproducible: the same source gives the same values).
 
 ## 4. The converge run script
 
 Converge reaches the VM through Azure run-command with the owner's own login; there is no SSH.
 
 1. Build the bundle: `ops/converge/build-bundle.zsh <out>`.
-2. Prepend a private header (in `~/.config/union/run/`, mode 600) that exports, one per line: `UNION_EDGE_LABEL_DOMAIN=<domain>`, `UNION_EDGE_BLOB_URL=<the edge container URL>`, `UNION_DEPLOY_TENANT=<tenant id>`, `UNION_DEPLOY_AUDIENCE_URI=api://<name>`, `UNION_DEPLOY_AUDIENCE_ID=<API client id>`, `UNION_IMAGES_URL=<the images container URL>` and the three `UNION_DEPLOY_SHA256_*`. The URLs come from the platform outputs, the ids from the identity outputs. Check it with `bash -n`; the script must stay under 256 KB.
+2. Prepend a private header (in `~/.config/union/run/`, mode 600) that exports, one per line: `UNION_EDGE_LABEL_DOMAIN=<domain>`, `UNION_EDGE_BLOB_URL=<the edge container URL>`, `UNION_DEPLOY_TENANT=<tenant id>`, `UNION_DEPLOY_AUDIENCE_URI=api://<name>`, `UNION_DEPLOY_AUDIENCE_ID=<API client id>`, `UNION_IMAGES_URL=<the images container URL>` and the `UNION_DEPLOY_SHA256_*` values for API, HELPER and HEALTHD. To add the federation signer (section 14), also export `UNION_SIGNER_ISSUER=<issuer URL>` and `UNION_DEPLOY_SHA256_SIGNER`. The URLs come from the platform outputs, the ids from the identity outputs. Check it with `bash -n`; the script must stay under 256 KB.
 3. Run: `az vm run-command invoke -g <rg> -n <vm> --command-id RunShellScript --scripts @<script>`.
 4. **Data disk, once.** On the first run that should use it, add `export UNION_DATA_INIT=1` to the header. Converge formats the disk only if it is completely blank, stops Postgres, the apps and the deploy service, copies the data, mounts it and starts them again (a short outage; pick a quiet moment). Then remove the line. Without it a blank disk is left alone and `verify` fails until the disk is in use. The device defaults to Azure's LUN 0 link (`UNION_DATA_DEVICE`). The earlier copies stay on the OS disk, hidden beneath the mounts. Afterwards reboot once and check `verify` and each app.
 5. **Disk quotas, once,** on a data disk that was set up without them (`verify` says "disk quotas are off"): add `export UNION_DATA_QUOTA=1` to the header and run. Converge stops the edge, the apps, Postgres and the deploy service, unmounts the disk, checks the filesystem, turns project quotas on, and mounts and starts everything again (a short outage). If it cannot, it mounts the disk unchanged, starts everything and fails. Then remove the line. Until then no app can have scratch space.
 6. The output is capped and shows only the end. A second run is idempotent: it prints `changed:` lines for anything it did and ends with the `verify` list. Any `FAIL:` line is a real finding.
 
-The first run on a fresh host installs the firewall first, then packages, users, Postgres, SSH hardening (sshd is disabled; the serial console and run-command are the ways in), the origin key and CSR, and, once the binaries are published, the three deploy services. With no certificate in storage yet, the edge stays stopped and `verify` says so; that is not an error.
+The first run on a fresh host installs the firewall first, then packages, users, Postgres, SSH hardening (sshd is disabled; the serial console and run-command are the ways in), the origin key and CSR, and, once the binaries are published, the deploy services (and the federation signer, when asked). With no certificate in storage yet, the edge stays stopped and `verify` says so; that is not an error.
 
 ## 5. The origin certificate
 
@@ -130,3 +130,30 @@ Nothing in union is edited, and no list of apps exists: this is private host sta
 - **Origin certificate:** `verify` reports the days left. Sign a new CSR (`openssl req` on the host with the same key, or delete the CSR and let converge write a new one), upload `origin.pem`, run converge. A refused replacement leaves the edge serving the old one.
 - **Client certificate:** repeat section 6 with a new CA, upload the new `client-ca.pem` and the new client certificate, and make the CDN side current first or at the same time; converge swaps `client-ca.pem` the same way as the origin certificate.
 - **Binaries:** a new tag, a reviewer approval, new hashes in the header, converge.
+- **Reboot once after the converge that drops the deploy helper's private `/tmp`** (a host converged before that change): an app user's long-lived podman process may still hold the old, deleted one, and its next deploy or restart then fails with "no such file or directory" until a reboot.
+- **Federation signing key:** yearly, or on any suspicion; section 14.
+
+## 14. The federation signer (optional)
+
+For an app that sets `union.azure=true` and needs to use Azure services as its own Entra identity ([WORKERS.md](WORKERS.md), "Access to Azure resources"). Nothing here applies to an app that does not ask.
+
+**Once, before any app relies on it**
+
+1. Decide the **issuer URL**: the address of a small public web location that you alone can write, with no trailing slash. It is written into every app's federated credential, so it cannot change later. It must be outside the platform's main storage account, which stays closed to public reads. The platform layer can create exactly that: set `issuer_account = true` in its tfvars, plan, read, apply (it is the only public storage in the platform: one container, each file readable by its address but the container not listable, with a delete lock; nothing grants the host a role on it, and `tests/issuer-account.test.zsh` guards that). Its output `issuer_url` is the issuer URL, and `issuer_container_id` is the scope for the owner's own write role in step 5.
+2. Add `export UNION_SIGNER_ISSUER=<issuer URL>` and `export UNION_DEPLOY_SHA256_SIGNER=<sha256>` to the converge header (section 4) and run converge. It creates the `union-fed` user, makes the signing key on the host (mode 400, owned by that user, on the data disk, never printed) and starts `union-signer`. A second run changes nothing.
+3. Read the public key list from the host with run-command: `runuser -u union-fed -- /opt/union/bin/union-signer jwks`. The list is on stdout; the key id is printed separately. Only public values appear.
+4. Write the discovery document, with the issuer exactly as in step 1 and the key list's address in `jwks_uri`: `{"issuer": "<issuer URL>", "jwks_uri": "<issuer URL>/keys.json", "response_types_supported": ["id_token"], "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["RS256"]}`.
+5. With your own login (a storage role for the duration, removed afterwards, as in section 7), upload the discovery document to `.well-known/openid-configuration` and the key list to `keys.json` under the issuer, content type `application/json`.
+6. Check: both addresses load over https without signing in, the issuer in the document equals the issuer URL character for character, and the key id in the key list is the one the host printed.
+7. In each app's own Terraform, add a federated credential on its identity: the issuer URL, the subject `union:<the object id of the identity that deploys the app>` (lowercase), and the audience `api://AzureADTokenExchange`, and grant only the roles it needs. Until Entra has accepted an assertion from this issuer in your tenant, treat the whole path as unproven ([WORKERS.md](WORKERS.md), "To prove before relying on it").
+
+**Rotation** (yearly, or on suspicion)
+
+1. `runuser -u union-fed -- /opt/union/bin/union-signer stage`: creates the next key and prints a list holding both.
+2. Upload that list as `keys.json`. Wait for Entra's cache to refresh (the time is one of the things to prove; wait a day until it is known).
+3. `runuser -u union-fed -- /opt/union/bin/union-signer promote`, then `systemctl restart union-signer`. Assertions signed by the old key stay valid for up to an hour.
+4. After an hour, and the cache time again, upload the list holding only the new key (`union-signer jwks`).
+
+**If the key is lost or leaked.** Lost: stop `union-signer`, remove `/var/lib/union/signer/current.pem`, run converge (it makes a new key), publish its list as in steps 3 to 5, and apps regain access as Entra picks it up. No data is involved. Leaked: do that at once, and also remove the roles or federated credentials of any app whose access matters more than a short outage; the key list's cache means replacing the key is not instant.
+
+**Switching it off for one app** is a redeploy without the label: its token directory and token are removed at once and it leaves the signer's list. To switch it off for all apps, stop and disable `union-signer`: tokens expire within the hour.

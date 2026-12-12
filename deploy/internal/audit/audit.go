@@ -28,6 +28,10 @@ const (
 	Connection  Event = "connection-refused"
 	Panic       Event = "panic"
 	Reconcile   Event = "reconcile"
+	// The signer's trail: a token file was written for a namespace, or taken away because the app is no longer on the list. Neither
+	// carries the token, which has no field.
+	TokenWritten Event = "token-written"
+	TokenRemoved Event = "token-removed"
 )
 
 // Outcome says how it went.

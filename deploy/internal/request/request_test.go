@@ -80,7 +80,7 @@ func TestLabels(t *testing.T) {
 			t.Errorf("%q refused", l)
 		}
 	}
-	for _, l := range []string{"", "a", "1abc", "Abc", "a_b", "a.b", "-ab", "union", "deploy", "www", "health", "a234567890123456789012345", "a/b", "ab\n", "public", "template0", "template1", "postgres"} {
+	for _, l := range []string{"", "a", "1abc", "Abc", "a_b", "a.b", "-ab", "union", "deploy", "www", "health", "a234567890123456789012345", "a/b", "ab\n", "public", "template0", "template1", "postgres", "union-fed"} {
 		if ValidLabel(l) {
 			t.Errorf("%q accepted", l)
 		}

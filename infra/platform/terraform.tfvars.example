@@ -6,3 +6,5 @@ location         = "<region>"
 admin_public_key = "<ssh public key>"
 # The CDN's published IPv4 ranges (fetch them from the CDN's documentation when applying).
 cdn_ipv4_ranges = ["192.0.2.0/24"]
+# Create the small public-read account for the federation signer's public key (RUNBOOK.md section 14). Leave off until it is wanted.
+# issuer_account = true

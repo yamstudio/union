@@ -49,3 +49,13 @@ output "image_writer_role_name" {
   description = "Name of the custom role an app's deploy identity gets on the images container, with a path condition (the app's own identity layer takes it in its tfvars)."
   value       = azurerm_role_definition.image_writer.name
 }
+
+output "issuer_container_id" {
+  description = "Resource manager id of the public issuer container, if created: the owner's own login needs a write role here to publish the key list. No role is given to the host."
+  value       = one(azurerm_storage_container.issuer[*].id)
+}
+
+output "issuer_url" {
+  description = "The issuer URL if the issuer account is created: https URL of the public container, no trailing slash. It goes into converge as UNION_SIGNER_ISSUER and into each opted-in app's federated credential, and cannot change afterwards."
+  value       = var.issuer_account ? "${trimsuffix(azurerm_storage_account.issuer[0].primary_blob_endpoint, "/")}/${azurerm_storage_container.issuer[0].name}" : null
+}

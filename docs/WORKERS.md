@@ -1,6 +1,6 @@
 # Long-running workers
 
-Status: **partly built.** Steps 1 and 2 of the order of work exist (see below); the rest is a proposal. [DESIGN.md](DESIGN.md) remains the source of truth for what exists.
+Status: **partly built.** Steps 1 and 2 of the order of work exist (see below). Step 3 is built apart from the proof against Entra; step 4 is a proposal. [DESIGN.md](DESIGN.md) remains the source of truth for what exists.
 
 ## Goal
 
@@ -17,7 +17,7 @@ Rules that still hold:
 | # | Topic | Proposal | State |
 |---|---|---|---|
 | 1 | Where workers run | The same VM as everything else | **Decided** |
-| 2 | Access to the app's own Azure resources | The host vouches for the app to Entra (workload federation) | **Tentative** |
+| 2 | Access to the app's own Azure resources | The host vouches for the app to Entra (workload federation), through a separate signer service | **Decided** (built; not yet proven against Entra) |
 | 3 | Temporary disk space | The data disk, with a hard limit per app | **Decided** |
 | 4 | Sharing CPU, memory and disk speed | A `batch` class that gets more memory and comes second | **Decided** (disk speed not built) |
 | 5 | VM size | Keep the current size | **Decided** |
@@ -33,23 +33,47 @@ Optional image labels. The host clamps every value to its own maximum, and an ap
 | `union.class` | `web` or `batch` | `web` |
 | `union.scratch` | Temporary disk space, in GiB | none |
 | `union.stop-timeout` | Seconds the app gets to shut down cleanly (up to about 90) | 30 |
+| `union.azure` | `true` to receive a federated token file (see below) | off |
 
 `union.memory` already exists; `batch` raises its maximum.
 
 ## Access to Azure resources
 
-An app needs an Entra token to use an Azure service (storage, for example), and apps cannot use the VM's identity (the metadata service is root only).
+An app that sets `union.azure=true` can use an Azure service (storage, for example) as its **own** Entra identity. Apps cannot use the VM's identity (the metadata service is root only), and no app holds a secret.
 
-1. The app asks a local socket for a token request it can show Entra.
-2. A small host service identifies the app by its unix uid and signs a short-lived assertion naming that app's namespace.
-3. The app exchanges the assertion with Entra for a token **in its own identity**.
-4. Entra accepts it because the app's own Terraform added a federated credential: trust this issuer, for this namespace. The same Terraform grants that identity its roles on the services it uses.
+1. A separate **signer** service writes each opted-in app a short-lived signed assertion into a file only that app can read. The app never asks: there is no socket and nothing an app can send.
+2. The app's Azure SDK exchanges the file's content with Entra for an access token in the app's own identity. The platform sets only the file path, `AZURE_FEDERATED_TOKEN_FILE`; an app cannot set `AZURE_*` names through its environment, so it takes its own client and tenant ids from its own settings.
+3. Entra accepts it because the app's own Terraform added a federated credential: trust this issuer, this subject, this audience. The same Terraform grants that identity its roles on the services it uses. The signer can grant nothing that Terraform did not.
 
-Union holds one signing key, in a root-controlled file on the data disk. Its public half is published where the host cannot change it. No key vault, no per-app entry, and the app holds no secret.
+### The assertion
 
-Someone with root on the VM can act as any app that trusts the issuer, until the key is replaced. Replacing that one key locks them out.
+- Signed RS256 with an RSA 3072 key, because RS256 is what Entra documents for outside issuers. The algorithm is one setting, so it can change when Entra accepts others. Post-quantum signatures for JOSE exist (RFC 9964), but Entra support is not known, so what Entra accepts decides.
+- The subject is `union:` plus the lowercase Entra object id of the identity that deploys the app. The host authenticated that identity; the label is only a first-come claim and is never used. The audience is `api://AzureADTokenExchange`. The issuer is the published URL, written identically everywhere (Entra matches case-sensitively). It also carries `iat`, `nbf`, `exp`, a `jti` and the key's `kid`.
+- Valid for one hour, rewritten about every 20 minutes by atomic rename. The SDK exchanges about once an hour anyway, because Entra's access token lasts about that long. A longer assertion would only keep a leaked file usable for longer.
 
-Each app should grant itself only the roles it needs. On storage, a role without delete rights can usually still overwrite, so turn on versioning or immutability.
+### The signer
+
+- Its own unit and system user (`union-fed`, which no label may take), nothing else. No listening socket. Sandboxed like the deploy API: empty capability set, strict filesystem, syscall filter, small memory, task and CPU caps.
+- It is separate from the helper on purpose. The helper handles untrusted images and runs container children, so it cannot take that sandbox, and a bug there that only leaks data should not reach the key. Against code running as root, the split makes no difference.
+- It learns which apps opted in from a read-only list the helper maintains (namespace, uid, subject), never from an app, and checks each entry's form before using it.
+- The key is generated on the host, mode 0400, owned by the signer, on the data disk and outside every path that is backed up. It never appears in CI, Terraform state or logs. Disk snapshots are deferred; if they are added, the key will be in them and must be treated accordingly.
+- Token files live on tmpfs, in a directory per app that the signer owns and that carries the app's group (setgid, mode 2750, made by the helper and recreated at boot), so only the app's group can read the file (mode 640). The directory is mounted read-only into the container. They are never on disk, in logs or in an environment variable. The audit log records that a token was written for a namespace, at what time, never its content.
+- It fails closed. If the signer stops, files expire within an hour and apps lose access. A file may not exist yet when an app first starts, so an app must retry. The host's clock must be right, or Entra rejects the assertions.
+
+### Publishing the public key
+
+Entra fetches the issuer's public key from a web address, without logging in. Two small public files serve it: the discovery document and the key list.
+
+- They live in their own small storage account, which holds nothing else and allows public read. The platform's main account stays closed to public access.
+- The host's identity has **no** write role there. Only the owner writes. Whoever can change these files can make Entra trust their own key, so this is the one place that must stay out of the host's reach. A check that the host identity holds no role on it belongs in the platform layer's tests.
+- The issuer URL is in every app's federated credential, so it cannot change once apps trust it.
+- Rotation (yearly, or on suspicion): list the new key beside the old one, switch the signer, remove the old key once the longest assertion has expired and Entra's cache has had time to refresh.
+
+### Trust and revocation
+
+- Whoever has root on the VM can act as any opted-in app, until the key is replaced. A leaked key does the same from anywhere, for every app that trusts the issuer. So each app should grant its identity only the roles it needs. On storage, a role without delete rights can usually still overwrite, so turn on versioning or immutability.
+- Revocation, from fastest to slowest: remove the app's role assignment or federated credential in Azure (immediate, one app); stop the signer (access ends within an hour, every app); replace the key (every app, but Entra caches the key list, so it is not instant).
+- An app must use a standard workload-identity credential that rereads the file at each exchange. One that reads it once at start breaks after an hour. The contract check should test this once the feature exists.
 
 ## Disk
 
@@ -102,7 +126,7 @@ Hosts that an app connects to see the VM's public address, which the edge design
 
 ## Remaining risk
 
-All apps share one kernel. Someone who takes over an app and then exploits a kernel flaw gets every database on the host. The limits here protect against a greedy or broken app, not against that. Only a separate VM would.
+All apps share one kernel. Someone who takes over an app and then exploits a kernel flaw gets every database on the host. The limits here protect against a greedy or broken app, not against that. Only a separate VM would. Federation adds to what that takes: root on the VM also reaches whatever each opted-in app's identity reaches in Azure, so those roles are the real limit.
 
 ## To prove before relying on it
 
@@ -111,10 +135,14 @@ All apps share one kernel. Someone who takes over an app and then exploits a ker
 3. The CPU, memory and bandwidth limits take effect on the user slice.
 4. Network throughput through the rootless network helper is good enough.
 5. A container really gets its full stop timeout.
+6. Entra accepts an RS256 assertion from the published issuer, and what its longest assertion lifetime is.
+7. How long Entra caches the key list, to set the rotation window.
+8. A rootless container can read its own token file through the access list, and no other app's uid can.
+9. The host's time sync keeps assertions valid, and the signer fails closed when it does not.
 
 ## Order of work
 
 1. Resource classes, connection limits and stop timeout. **Built:** the class with its memory, CPU and open-file limits, the cap on open outgoing connections, the stop timeout and the memory reserved for Postgres. Not yet: limits on disk bandwidth, on new connections per second and on incoming requests, and refusing a deployment that would overcommit memory.
 2. Disk quotas and scratch. **Built.**
-3. Host-vouched access to Azure.
+3. Host-vouched access to Azure. **Built:** the signer, the `union.azure` label, the helper's list, the token directory and mount, converge, the contract check's placeholder, tests (including the converge container test, where an app reads its token from inside a rootless container) and the owner's steps ([RUNBOOK.md](RUNBOOK.md), section 14). The platform layer has the separate public-read storage account as an opt-in (nothing is created until the owner sets `issuer_account`, and a test checks that the host has no role on it). **Not done:** the proof against Entra (items 6 and 7 above), which needs a real tenant, the published key and a throwaway identity.
 4. Second outbound address.

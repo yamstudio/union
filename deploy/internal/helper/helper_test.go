@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"yamstudio.unicorn/deploy/internal/descriptor"
 	"yamstudio.unicorn/deploy/internal/jobs"
 	"yamstudio.unicorn/deploy/internal/request"
+	"yamstudio.unicorn/deploy/internal/signer"
 	"yamstudio.unicorn/deploy/internal/state"
 )
 
@@ -71,6 +73,7 @@ type fakeSys struct {
 	up    map[string]bool // labels whose service runs
 	store int64           // reported image store bytes
 	data  int64           // reported data directory bytes
+	azure []signer.App    // the signer's list as last written
 }
 
 // wipe is a rebuilt OS disk: no image store, nothing running.
@@ -93,6 +96,44 @@ func (f *fakeSys) ScratchReady(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.fail["ScratchReady"]
+}
+func (f *fakeSys) AzureReady(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fail["AzureReady"]
+}
+func (f *fakeSys) SetAzureApps(_ context.Context, apps []signer.App) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	same := len(apps) == len(f.azure)
+	for _, a := range apps { // the host writes nothing when the list is already what it should be, so the fake records nothing either
+		found := false
+		for _, b := range f.azure {
+			found = found || a == b
+		}
+		same = same && found
+	}
+	if same {
+		return nil
+	}
+	f.calls = append(f.calls, "SetAzureApps")
+	if e := f.fail["SetAzureApps"]; e != nil {
+		return e
+	}
+	f.azure = append([]signer.App(nil), apps...)
+	return nil
+}
+
+// listed is the signer's list as label=namespace pairs, sorted.
+func (f *fakeSys) listed() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, a := range f.azure {
+		out = append(out, a.Label+"="+a.OID)
+	}
+	sort.Strings(out)
+	return strings.Join(out, ",")
 }
 func (f *fakeSys) Active(_ context.Context, l string) bool {
 	f.mu.Lock()

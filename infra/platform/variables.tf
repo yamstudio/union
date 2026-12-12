@@ -94,3 +94,9 @@ variable "backup_retention_days" {
   type        = number
   default     = 90
 }
+
+variable "issuer_account" {
+  description = "Create the small public-read storage account that holds the federation signer's public key (WORKERS.md, RUNBOOK.md section 14). Off by default: nothing is created, and no part of the platform is public, until the owner asks."
+  type        = bool
+  default     = false
+}
