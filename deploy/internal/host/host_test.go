@@ -824,6 +824,10 @@ func TestPruneRemovesEverythingButTheKeptImagesAndNeverForces(t *testing.T) {
 	if !strings.Contains(joined, "podman rmi -- "+old) || strings.Contains(joined, "rmi -- "+keep) || strings.Contains(joined, "not-an-id") {
 		t.Fatalf("%s", joined)
 	}
+	// A kept image may be untagged (a newer load took its tag), so nothing may remove images by their being untagged.
+	if strings.Contains(joined, "image prune") || strings.Contains(joined, "system prune") {
+		t.Fatalf("a prune that does not honour keep: %s", joined)
+	}
 	if strings.Contains(joined, "rmi --force") || strings.Contains(joined, "rmi -f") {
 		t.Fatalf("an image was forced out: %s", joined)
 	}
