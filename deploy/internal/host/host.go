@@ -1142,8 +1142,9 @@ func (s *System) Start(ctx context.Context, label, image string, d descriptor.De
 	return nil
 }
 
-// Usage returns the bytes under the namespace user's image store and under its data directory. It only reads sizes and never follows a
-// link, so a tree the app controls cannot steer it elsewhere.
+// Usage returns the bytes under the namespace user's image store and under its data directory. A file with several hard links counts
+// once in each tree, as it does on the disk: some base images ship one program under a hundred names. It only reads sizes and never
+// follows a symbolic link, so a tree the app controls cannot steer it elsewhere.
 func (s *System) Usage(ctx context.Context, label string) (store, data int64, err error) {
 	if err := okLabel(label); err != nil {
 		return 0, 0, err
@@ -1159,6 +1160,8 @@ func (s *System) Usage(ctx context.Context, label string) (store, data int64, er
 
 func treeSize(ctx context.Context, root string) (int64, error) {
 	var n int64
+	type inode struct{ dev, ino uint64 }
+	counted := map[inode]bool{} // only files with more than one link
 	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -1170,9 +1173,18 @@ func treeSize(ctx context.Context, root string) (int64, error) {
 			return ctx.Err()
 		}
 		if d.Type().IsRegular() {
-			if fi, err := d.Info(); err == nil {
-				n += fi.Size()
+			fi, err := d.Info()
+			if err != nil {
+				return nil // removed during the walk
 			}
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+				id := inode{uint64(st.Dev), st.Ino}
+				if counted[id] {
+					return nil
+				}
+				counted[id] = true
+			}
+			n += fi.Size()
 		}
 		return nil
 	})

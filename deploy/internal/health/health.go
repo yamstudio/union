@@ -225,3 +225,16 @@ func Quota(name string, measure func(context.Context) (int64, error), capBytes i
 		return Result{Name: name, OK: true, Detail: fmt.Sprintf("%.0f%% of the cap", pct)}
 	}
 }
+
+// Headroom is not OK once a namespace is at warn*capBytes or more, so that a cap which refuses the next deployment shows up before
+// that deployment does. It holds nothing and is never fatal. Detail is for the operator log.
+func Headroom(name string, measure func(context.Context) (int64, error), capBytes int64, warn float64) Check {
+	return func(ctx context.Context) Result {
+		n, err := measure(ctx)
+		if err != nil {
+			return Result{Name: name, Detail: "cannot measure"}
+		}
+		return Result{Name: name, OK: float64(n) < warn*float64(capBytes),
+			Detail: fmt.Sprintf("%.0f%% of the cap", float64(n)/float64(capBytes)*100)}
+	}
+}

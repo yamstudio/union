@@ -521,6 +521,11 @@ check "the reconcile pass is audited per step" "sh 'grep -q \"audit=1 event=reco
 check "converge recorded that its verification passed" "[[ \"\$(sh 'cut -d\" \" -f2 /var/lib/union/converge-verify')\" == ok ]]"
 sh 'systemctl start union-healthd.service' > /dev/null || true
 check "healthd reports the failure burst the forged tokens caused" "sh 'journalctl -u union-healthd --no-pager | grep -q \"deploy failures\"'"
+# healthd's sandbox hides most of /home-like paths. A cap of 1 MiB, for one run, makes it report the store it measured: had it seen
+# an empty /home, the store would be 0 and nothing would be logged.
+sh 'mkdir -p /run/systemd/system/union-healthd.service.d && printf "[Service]\nExecStart=\nExecStart=/opt/union/bin/union-healthd -store-cap-mib=1\n" > /run/systemd/system/union-healthd.service.d/cap.conf && systemctl daemon-reload && systemctl start union-healthd.service' > /dev/null || true
+check "healthd, in its sandbox, measures a namespace's image store" "sh 'journalctl -u union-healthd --no-pager | grep -q \"image store e2eapp.*of the cap\"'"
+sh 'rm -r /run/systemd/system/union-healthd.service.d && systemctl daemon-reload' > /dev/null || true
 check "a failure burst is a signal, not an outage: /healthz stays 200" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 200 ]]"
 check "no token and no storage credential in the harness log" "! sh 'for f in /var/lib/e2e/tok/a /var/lib/e2e/tok/b /var/lib/e2e/tok/forged_*; do grep -qF \"\$(cat \$f)\" /tmp/e2ed.log && exit 0; done; grep -q stub-storage-token /tmp/e2ed.log'"
 check "the harness log recorded the auth refusals by reason" "sh 'grep -q \"event=auth-refused\" /tmp/e2ed.log'"

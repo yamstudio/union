@@ -191,3 +191,22 @@ func TestQuotaReportsAFailedHoldAndAFailedMeasure(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+func TestHeadroomReportsFromTheWarningLineAndIsNeverFatal(t *testing.T) {
+	var size int64
+	var fail error
+	c := Headroom("image store web-a", func(context.Context) (int64, error) { return size, fail }, 100, 0.8)
+	for _, tc := range []struct {
+		size int64
+		ok   bool
+	}{{0, true}, {79, true}, {80, false}, {100, false}, {150, false}} {
+		size = tc.size
+		if r := c(context.Background()); r.OK != tc.ok || r.Fatal {
+			t.Fatalf("size %d: %+v", tc.size, r)
+		}
+	}
+	size, fail = 0, errors.New("walk")
+	if r := c(context.Background()); r.OK || r.Fatal {
+		t.Fatalf("a failed measure: %+v", r)
+	}
+}

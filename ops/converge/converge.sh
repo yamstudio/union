@@ -878,7 +878,10 @@ ExecStart=/opt/union/bin/union-healthd
 ProtectSystem=strict
 ReadWritePaths=/run/union /var/lib/union
 PrivateTmp=yes
-ProtectHome=yes
+# healthd measures each namespace's image store, which is under /home: that one tree is bound back, read-only. /root and /run/user
+# stay empty.
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home
 ProtectKernelModules=yes
 NoNewPrivileges=yes
 MemoryMax=128M
