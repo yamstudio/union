@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Test driver for the converge container test: calls the deploy API of the e2ed harness with a test token (a file in /tmp/tok).
+# Test driver for test-container.zsh: calls the deploy API with a test token (a file in /var/lib/e2e/tok).
 #   e2e-api.sh call <token|none> <METHOD> <path> [json]   print "<http code> <body>"
 #   e2e-api.sh deploy <token> <json>                      POST a deployment, wait for it to end, print "<state> <id>"
 #   e2e-api.sh rollback <token>                           POST /v1/rollback (no id: the previous version), wait, print "<state> <id>"
 set -euo pipefail
-# Through the real edge: the per-zone client certificate and the public host name, as the CDN would.
-api=https://union.example.com
-curl_edge=(--cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key)
+# Through the real edge, by its socket and the public host name, as the tunnel would.
+api=http://union.example.com
+curl_edge=(--unix-socket /run/union-edge/edge.sock)
 
 call() { # call <token|none> <METHOD> <path> [json]
   local tok=$1 method=$2 path=$3 body=${4:-} code

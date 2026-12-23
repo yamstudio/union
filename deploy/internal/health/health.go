@@ -115,17 +115,6 @@ func Command(name string, fatal bool, run func(ctx context.Context) error) Check
 	}
 }
 
-// CertDays fails when the origin certificate has fewer than min days left (fatal: the edge would soon refuse every visitor).
-func CertDays(name string, days func() (int, error), min int) Check {
-	return func(context.Context) Result {
-		d, err := days()
-		if err != nil {
-			return Result{Name: name, Fatal: true, Detail: "no readable certificate"}
-		}
-		return Result{Name: name, OK: d >= min, Fatal: true, Detail: fmt.Sprintf("%d days left", d)}
-	}
-}
-
 // App asks one app's health path over its socket. Never fatal: an unhealthy app degrades only itself.
 func App(label, socket, path, host string) Check {
 	return func(ctx context.Context) Result {
@@ -146,19 +135,6 @@ func App(label, socket, path, host string) Check {
 		}
 		resp.Body.Close()
 		return Result{Name: "app " + label, OK: resp.StatusCode == http.StatusOK, Detail: fmt.Sprintf("status %d", resp.StatusCode)}
-	}
-}
-
-// RebootRequired reports a pending reboot (the file unattended upgrades leave). Never fatal: the night window reboots by itself, so it
-// only turns unhealthy-looking when the reboot has waited longer than warnAfter.
-func RebootRequired(name, path string, now func() time.Time, warnAfter time.Duration) Check {
-	return func(context.Context) Result {
-		fi, err := os.Stat(path)
-		if err != nil {
-			return Result{Name: name, OK: true, Detail: "none pending"}
-		}
-		age := now().Sub(fi.ModTime())
-		return Result{Name: name, OK: age < warnAfter, Detail: fmt.Sprintf("reboot pending for %dh", int(age.Hours()))}
 	}
 }
 

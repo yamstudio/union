@@ -1,0 +1,12 @@
+[Unit]
+Description=configure this union release
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/union/bin/converge
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

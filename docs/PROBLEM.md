@@ -1,6 +1,6 @@
 # union: problem statement
 
-Status: problem-first. **No solution is chosen.** Nothing here should be read as implying one.
+Status: the problem as first stated. [OPTIONS.md](OPTIONS.md) surveys the answers and [DESIGN.md](DESIGN.md) describes the one that was built.
 
 ## Background
 
@@ -38,13 +38,3 @@ A shared host, such as one large VM running apps independently, is a candidate. 
 - **Zero-touch.** No steady stream of upgrades and breakage.
 - **Observable.** Its health is visible without logging in to check.
 - **At least as secure as App Service.** A shared host has a larger attack surface, and the bar is parity with the PaaS setup.
-
-## Out of scope for now
-
-Choosing a solution. The next step is an options comparison against the constraints above.
-
-## Open questions
-
-- Which resources can be shared across apps, and which must stay isolated?
-- What is the target monthly cost for a new small app?
-- How much Azure dependence is acceptable?

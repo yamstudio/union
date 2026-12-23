@@ -41,8 +41,6 @@ type System interface {
 	Active(ctx context.Context, label string) bool
 	// Logs returns the tail of the namespace service's own output (its journal), for the owner of the job that failed to start it.
 	Logs(ctx context.Context, label string) string
-	// ScratchReady fails when the host cannot give an app limited scratch space.
-	ScratchReady(ctx context.Context) error
 	// AzureReady fails when the host has no signer, so cannot give an app a token file. SetAzureApps replaces the list of apps the
 	// signer writes tokens for.
 	AzureReady(ctx context.Context) error
@@ -60,9 +58,6 @@ type Config struct {
 	MaxNamespaces int // bound labels
 	StoreCapMiB   int // one namespace's image store, counting the incoming archive
 	DataCapMiB    int // one namespace's data directory, checked at deploy time
-	// ScratchTotalGiB bounds the scratch space of all namespaces together, so that filling every one of them leaves room for the
-	// databases.
-	ScratchTotalGiB int
 }
 
 // ErrLimit is returned when a platform cap refuses a deployment.
@@ -78,7 +73,6 @@ type Helper struct {
 	mu     sync.Mutex
 	locks  map[string]*sync.Mutex
 	bindMu sync.Mutex // the namespace cap and the claim of a new label happen together
-	diskMu sync.Mutex // the scratch total is checked and the record claiming a share saved without another claim in between
 
 	azMu      sync.Mutex        // the signer's list is rebuilt and written by one caller at a time
 	azPending map[string]string // namespace to label, for versions about to start
@@ -177,15 +171,7 @@ func (h *Helper) deploy(ctx context.Context, j jobs.Job, progress func(jobs.Stat
 	if err != nil {
 		return err
 	}
-	if d.ScratchGiB > 0 {
-		h.diskMu.Lock()
-		defer h.diskMu.Unlock()
-	}
-	err = h.makeRoom(ctx, d.Label, rec, path)
-	if err == nil && d.ScratchGiB > 0 {
-		err = h.roomForScratch(ctx, j.NS, d.ScratchGiB)
-	}
-	if err := step("limits", err); err != nil {
+	if err := step("limits", h.makeRoom(ctx, d.Label, rec, path)); err != nil {
 		return err
 	}
 	image, err := h.Sys.Load(ctx, d.Label, path)
@@ -299,35 +285,6 @@ func (h *Helper) makeRoom(ctx context.Context, label string, rec state.Record, a
 	return nil
 }
 
-// roomForScratch refuses scratch space the host cannot limit, or that would take the total past its bound. Another namespace counts
-// with the larger of what its current and its previous version ask for, since a rollback may bring either.
-func (h *Helper) roomForScratch(ctx context.Context, ns string, gib int) error {
-	if err := h.Sys.ScratchReady(ctx); err != nil {
-		return fmt.Errorf("scratch: %w", err)
-	}
-	labels, err := h.State.Labels()
-	if err != nil {
-		return err
-	}
-	total := gib
-	for _, other := range labels {
-		if other == ns {
-			continue
-		}
-		rec, ok, err := h.State.Load(other)
-		if err != nil {
-			return err
-		}
-		if ok {
-			total += max(rec.Desc.ScratchGiB, rec.PrevDesc.ScratchGiB)
-		}
-	}
-	if h.Cfg.ScratchTotalGiB > 0 && total > h.Cfg.ScratchTotalGiB {
-		return fmt.Errorf("%w: scratch space", ErrLimit)
-	}
-	return nil
-}
-
 // switchTo starts the image, waits for health, and only then points the edge at it.
 func (h *Helper) switchTo(ctx context.Context, d descriptor.Descriptor, image string, env map[string]string) error {
 	if err := h.Sys.Start(ctx, d.Label, image, d, env); err != nil {
@@ -412,7 +369,7 @@ func (h *Helper) syncAzure(ctx context.Context) error {
 	return h.writeAzureLocked(ctx)
 }
 
-// writeAzureLocked builds the list from the records on the data disk, the one source of truth, so it is the same after any sequence
+// writeAzureLocked builds the list from the records on the state volume, the one source of truth, so it is the same after any sequence
 // of jobs, a failure or a rebuild. An app is listed when the version on record asked for a token file, and was deployed.
 func (h *Helper) writeAzureLocked(ctx context.Context) error {
 	labels, err := h.State.Labels()

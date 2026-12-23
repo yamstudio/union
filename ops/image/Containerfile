@@ -1,0 +1,32 @@
+# union as one image. Packages, platform accounts and binaries are fixed here; converge writes the configuration at every start; state
+# lives on volumes (union-swap.sh names them). Build from the repository root:
+#   podman build -f ops/image/Containerfile -t localhost/union:<version> .
+FROM docker.io/library/golang:1.27.5 AS build
+COPY deploy /src/deploy
+COPY ops/release /src/ops/release
+RUN /src/ops/release/build-binaries.sh /out
+
+# A fixed Debian release: its successor brings another Postgres major, and the cluster on the volume must be upgraded first.
+FROM docker.io/library/debian:trixie
+# Fixed ids, before any package takes one, so that files on the volumes keep their owner in every image. converge adds the signer's (985)
+# where the signer is on.
+RUN set -eu; \
+    for a in postgres:990 union-tunnel:981 union-edge:982 union-deploy:983; do groupadd --system --gid "${a#*:}" "${a%:*}"; done; \
+    useradd --system --uid 990 --gid postgres --home-dir /var/lib/postgresql --shell /bin/bash postgres; \
+    for a in union-tunnel:981 union-edge:982 union-deploy:983; do \
+      useradd --system --uid "${a#*:}" --gid "${a%:*}" --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "${a%:*}"; \
+    done
+RUN export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+      systemd systemd-sysv dbus dbus-user-session ca-certificates curl iproute2 netbase nftables nginx openssl passt podman postgresql \
+      procps uidmap unattended-upgrades util-linux >/dev/null \
+    && curl -fsS -o /usr/share/keyrings/cloudflare-main.gpg https://pkg.cloudflare.com/cloudflare-main.gpg \
+    && echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' >/etc/apt/sources.list.d/union-cloudflared.list \
+    && apt-get update -qq && apt-get install -y -qq --no-install-recommends cloudflared >/dev/null \
+    && apt-get clean && rm -f /usr/sbin/policy-rc.d # the base image's: it would keep an unattended upgrade from restarting what it patched
+COPY --from=build /out/union-* /opt/union/bin/
+COPY --chmod=0755 ops/converge/converge.sh /opt/union/bin/converge
+COPY ops/image/*.service /etc/systemd/system/
+# nginx starts only with converge's configuration
+RUN systemctl disable nginx && systemctl enable union-shared-root union-converge
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

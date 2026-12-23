@@ -3,10 +3,6 @@ resource "azurerm_resource_group" "main" {
   location = var.location
 }
 
-# ---- network -----------------------------------------------------------------------------------------------------------------
-
-# ---- the host ----------------------------------------------------------------------------------------------------------------
-
 # ---- storage -----------------------------------------------------------------------------------------------------------------
 
 # Entra-only: no account keys, no shared access signatures, no public blobs.
@@ -40,7 +36,7 @@ resource "azurerm_storage_account" "main" {
 # The federation signer's public key (WORKERS.md). Entra fetches it without signing in, so this is the one public thing, and it is a
 # separate account so the main one stays closed. Only the owner writes here: nothing in this layer or the identity layer grants the
 # host's identity a role on it (tests/issuer-account.test.zsh checks), because whoever can change the key list decides which key Entra
-# trusts. The owner writes with their own login and a role for the duration (RUNBOOK.md, sections 7 and 14).
+# trusts. The owner writes with their own login and a role for the duration (RUNBOOK.md, sections 12 and 13).
 resource "azurerm_storage_account" "issuer" {
   count = var.issuer_account ? 1 : 0
 
@@ -107,11 +103,10 @@ resource "azurerm_role_definition" "image_writer" {
   assignable_scopes = [azurerm_storage_account.main.id]
 }
 
-# The origin certificate and the per-zone client CA, public material the owner places once (D15).
-resource "azurerm_storage_container" "edge" {
-  name                  = "edge"
-  storage_account_id    = azurerm_storage_account.main.id
-  container_access_type = "private"
+# No longer used. The account's delete lock covers its containers, so it is only dropped from state.
+removed {
+  from = azurerm_storage_container.edge
+  lifecycle { destroy = false }
 }
 
 # Offsite copies of every app database, written by the host (no delete; it only ever creates) and read back only by a restore the owner
@@ -135,7 +130,7 @@ resource "azurerm_storage_container" "state_platform" {
 }
 
 # The owner's own login reads and writes the Terraform state: a data-plane right that subscription ownership does not include. It is
-# limited to the two state containers, so the owner's login has no standing access to the images or the edge material.
+# limited to the two state containers, so the owner's login has no standing access to the images or the backups.
 data "azurerm_client_config" "current" {}
 
 resource "azurerm_role_assignment" "operator_state" {
@@ -149,8 +144,8 @@ resource "azurerm_role_assignment" "operator_state" {
   principal_id         = data.azurerm_client_config.current.object_id
 }
 
-# Old image archives expire. The host keeps images in its own stores, but a rebuilt host fetches the current and previous archive of each
-# app from here again, so the retention must exceed the longest gap between deployments of any app (DESIGN.md, R18).
+# Old image archives expire. The host keeps images in its own stores, but one that lost them fetches the current and previous archive of
+# each app from here again, so the retention must exceed the longest gap between deployments of any app (DESIGN.md, R18).
 resource "azurerm_storage_management_policy" "images" {
   storage_account_id = azurerm_storage_account.main.id
 
@@ -199,6 +194,5 @@ resource "azurerm_management_lock" "storage" {
   name       = "no-delete"
   scope      = azurerm_storage_account.main.id
   lock_level = "CanNotDelete"
-  notes      = "Holds the Terraform state, the images and the edge material."
+  notes      = "Holds the Terraform state, the images and the edge material." # changing the note replaces the lock
 }
-

@@ -1,7 +1,7 @@
-// Command e2estub is a TEST stand-in for the three things the converge container cannot reach: Entra's signing keys, the storage
-// service and the instance metadata identity. It serves them on loopback (keys and blobs over HTTPS with a throwaway certificate the
-// test hands to the real services through SSL_CERT_FILE, the identity over plain loopback HTTP), signs test tokens including a set of
-// forgeries, and writes them to files for the driving script. The real deploy binaries run unchanged against it. Never installed.
+// Command e2estub is a TEST stand-in for the two things the converge container cannot reach: Entra (its signing keys and its token
+// endpoint) and the storage service. It serves them on loopback over HTTPS, with a throwaway certificate the test hands to the real
+// services through SSL_CERT_FILE, signs test tokens including a set of forgeries, and writes them to files for the driving script. The
+// real deploy binaries run unchanged against it. Never installed.
 package main
 
 import (
@@ -31,8 +31,8 @@ import (
 const blobTok = "stub-storage-token"
 
 func main() {
-	tlsAddr := flag.String("tls", "127.0.0.1:8481", "https listen address (keys and blobs)")
-	imdsAddr := flag.String("imds", "127.0.0.1:8482", "plain http listen address (identity)")
+	tlsAddr := flag.String("tls", "127.0.0.1:8481", "https listen address")
+	clientCert := flag.String("client-cert", "/etc/union/identity.crt", "certificate the host signs its assertions with")
 	blobDir := flag.String("blobdir", "", "directory served as the images container")
 	out := flag.String("out", "", "directory for the certificate and the tokens")
 	tenant := flag.String("tenant", "", "tenant id")
@@ -110,13 +110,22 @@ func main() {
 	pair, err := tlsPair(certPEM, keyPEM)
 	must(err)
 
-	imds := http.NewServeMux()
-	imds.HandleFunc("/imds", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Metadata") != "true" {
-			w.WriteHeader(http.StatusBadRequest)
+	// The certificate flow: accept only an assertion signed by the certificate the host published.
+	mux.HandleFunc("POST /"+*tenant+"/oauth2/v2.0/token", func(w http.ResponseWriter, r *http.Request) {
+		raw, err := os.ReadFile(*clientCert)
+		if err == nil {
+			var pub *rsa.PublicKey
+			if pub, err = jwt.ParseRSAPublicKeyFromPEM(raw); err == nil {
+				id := r.PostFormValue("client_id")
+				_, err = jwt.Parse(r.PostFormValue("client_assertion"), func(*jwt.Token) (any, error) { return pub, nil },
+					jwt.WithValidMethods([]string{"PS256"}), jwt.WithAudience("https://"+r.Host+r.URL.Path), jwt.WithIssuer(id), jwt.WithSubject(id), jwt.WithExpirationRequired())
+			}
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		_, _ = w.Write([]byte(`{"access_token":"` + blobTok + `","expires_in":"3600"}`))
+		_, _ = w.Write([]byte(`{"access_token":"` + blobTok + `","expires_in":3599}`))
 	})
 
 	// Tokens.
@@ -164,7 +173,6 @@ func main() {
 	for n, t := range toks {
 		must(os.WriteFile(filepath.Join(td, n), []byte(t), 0o600))
 	}
-	go func() { log.Fatal(http.ListenAndServe(*imdsAddr, imds)) }()
 	must(os.WriteFile(filepath.Join(td, "ready"), nil, 0o600))
 	srv := &http.Server{Addr: *tlsAddr, Handler: mux, TLSConfig: pair}
 	log.Fatal(srv.ListenAndServeTLS("", ""))

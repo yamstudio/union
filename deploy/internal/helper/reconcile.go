@@ -11,7 +11,7 @@ import (
 	"yamstudio.unicorn/deploy/internal/request"
 )
 
-// Reconcile brings the host back to what the state on the data disk says, for every bound label: the user (with its recorded uid and
+// Reconcile brings the host back to what the state volume says, for every bound label: the user (with its recorded uid and
 // sub-ids), the database role, the image (fetched again from storage and verified against the recorded sha256 when the store is
 // gone), the unit, environment file and tmpfiles entry, and the edge block. It is safe to run at every start: a namespace whose
 // service is already running and whose image is present is left alone and only gets its edge block checked. A label that fails does

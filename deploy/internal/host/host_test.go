@@ -32,8 +32,6 @@ type fakeExec struct {
 	failOn  func(c Cmd) error
 	chowns  []string
 	listing string // output of `podman images`
-	mount   string // output of `findmnt`: the data disk's mount options
-	project string // output of `lsattr -d -p`
 }
 
 func (f *fakeExec) Run(ctx context.Context, c Cmd) ([]byte, error) {
@@ -54,10 +52,6 @@ func (f *fakeExec) Run(ctx context.Context, c Cmd) ([]byte, error) {
 		}
 	}
 	switch c.Name {
-	case "findmnt":
-		return []byte(f.mount), nil
-	case "lsattr":
-		return []byte(f.project), nil
 	case "useradd":
 		uid := c.Args[1]
 		name := c.Args[len(c.Args)-1]
@@ -119,7 +113,7 @@ func newSys(t *testing.T, mods ...func(*Config)) (*System, *fakeExec, Config) {
 	cfg.AppsDir, cfg.RunDir, cfg.ConfDir, cfg.UnitDir, cfg.TmpfilesDir = j("srv"), j("run/apps"), j("etc/apps"), j("etc/user"), j("etc/tmpfiles.d")
 	cfg.EdgeDir, cfg.DumpDir, cfg.UIDDir, cfg.PGSocketDir, cfg.HomeRoot, cfg.UserRunRoot = j("edge.d"), j("dumps"), j("uids"), j("pg"), j("home"), j("run/user")
 	cfg.PasswdFile, cfg.SubUIDFile, cfg.SubGIDFile = j("passwd"), j("subuid"), j("subgid")
-	cfg.NftDir, cfg.ScratchDir, cfg.QuotaMount = j("etc/nft.d"), j("scratch"), j("data")
+	cfg.NftDir = j("etc/nft.d")
 	cfg.ProbeTimeout, cfg.StartTimeout = 1500*time.Millisecond, time.Second
 	cfg.AzureDir, cfg.AzureListPath = j("run/azure"), j("etc/azure/apps.json") // never the real ones
 	for _, m := range mods {
@@ -256,7 +250,7 @@ func TestEnsureUserAllocatesStableUIDsAndSubIDs(t *testing.T) {
 	if !strings.Contains(string(tf), "2750 web-a union-edge") {
 		t.Fatalf("tmpfiles: %s", tf)
 	}
-	// A rebuilt OS disk (empty passwd, recorded uids kept) gives every label its old uid back, whatever order they return in.
+	// A new container (empty passwd, recorded uids kept) gives every label its old uid back, whatever order they return in.
 	os.WriteFile(cfg.PasswdFile, []byte("root:x:0:0::/root:/bin/bash\n"), 0o644)
 	os.Remove(cfg.SubUIDFile)
 	os.Remove(cfg.SubGIDFile)
@@ -638,7 +632,7 @@ func TestWriteEdgeValidatesBeforeReloadAndRestores(t *testing.T) {
 	}
 	b, _ := os.ReadFile(path)
 	blk := string(b)
-	for _, want := range []string{"server_name web-a.example.com;", "$ssl_client_verify != SUCCESS", "return 444", "proxy_pass http://unix:" + filepath.Join(cfg.RunDir, "web-a", "app.sock") + ";", "proxy_set_header Host $host;"} {
+	for _, want := range []string{"server_name web-a.example.com;", "listen unix:/run/union-edge/edge.sock;", "proxy_pass http://unix:" + filepath.Join(cfg.RunDir, "web-a", "app.sock") + ";", "proxy_set_header Host $host;"} {
 		if !strings.Contains(blk, want) {
 			t.Errorf("block lacks %q\n%s", want, blk)
 		}
@@ -1198,112 +1192,6 @@ func (f *fakeExec) index(sub string) int {
 		}
 	}
 	return -1
-}
-
-func TestScratchNeedsADiskWithQuotas(t *testing.T) {
-	s, fx, _ := newSys(t)
-	ctx := context.Background()
-	if err := s.EnsureUser(ctx, "web-a"); err != nil {
-		t.Fatal(err)
-	}
-	fx.mount = "rw,relatime,discard\n"
-	d := desc("web-a")
-	d.ScratchGiB = 40
-	fx.calls = nil
-	if err := s.Start(ctx, "web-a", image, d, nil); !errors.Is(err, ErrNoQuota) {
-		t.Fatalf("%v", err)
-	}
-	if fx.has("restart") || fx.has("setquota") {
-		t.Errorf("%v", fx.calls)
-	}
-	// An app that asks for none runs as it always did.
-	fx.calls = nil
-	if err := s.Start(ctx, "web-a", image, desc("web-a"), nil); err != nil {
-		t.Fatal(err)
-	}
-	if fx.has("setquota") || fx.has("chattr") {
-		t.Errorf("limits on a disk without quotas: %v", fx.calls)
-	}
-}
-
-func TestDiskLimits(t *testing.T) {
-	s, fx, cfg := newSys(t)
-	ctx := context.Background()
-	if err := s.EnsureUser(ctx, "web-a"); err != nil {
-		t.Fatal(err)
-	}
-	fx.mount = "rw,relatime,prjquota\n"
-	fx.project = "    0 --------------e------- /x\n"
-	data, scratch := filepath.Join(cfg.AppsDir, "web-a"), filepath.Join(cfg.ScratchDir, "web-a")
-	d := desc("web-a")
-	d.ScratchGiB = 40
-	fx.calls = nil
-	if err := s.Start(ctx, "web-a", image, d, nil); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		"find " + data + " -xdev -type f -exec chattr -p 120000 {} +",
-		"find " + data + " -xdev -depth -type d -exec chattr -p 120000 +P {} +",
-		"setquota -P 120000 0 5242880 0 500000 " + cfg.QuotaMount,
-		"-o web-a -g web-a " + scratch,
-		"find " + scratch + " -xdev -depth -type d -exec chattr -p 20000 +P {} +",
-		"setquota -P 20000 0 41943040 0 1000000 " + cfg.QuotaMount,
-	} {
-		if !fx.has(want) {
-			t.Errorf("missing %q in %v", want, fx.calls)
-		}
-	}
-	if stop, tag := fx.index("systemctl --user stop"), fx.index("chattr"); stop < 0 || stop > tag {
-		t.Error("existing files were tagged while the app could still be running")
-	}
-	unit, _ := os.ReadFile(s.unitPath("web-a"))
-	for _, want := range []string{"--volume=" + scratch + ":/scratch:rw", "--env=APP_SCRATCH=/scratch"} {
-		if !strings.Contains(string(unit), want) {
-			t.Errorf("unit lacks %q", want)
-		}
-	}
-
-	// Already tagged: the limits are set again, nothing is stopped or walked.
-	fx.project = "120000 --------------e----P-- " + data + "\n"
-	fx.calls = nil
-	if err := s.Start(ctx, "web-a", image, desc("web-a"), nil); err != nil {
-		t.Fatal(err)
-	}
-	if fx.has("chattr") || !fx.has("setquota -P 120000 0 5242880") {
-		t.Errorf("%v", fx.calls)
-	}
-
-	// A version without scratch gives the space back.
-	if err := os.MkdirAll(filepath.Join(scratch, "left"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	fx.calls = nil
-	if err := s.Start(ctx, "web-a", image, desc("web-a"), nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(scratch); !os.IsNotExist(err) {
-		t.Error("scratch is still there")
-	}
-	if !fx.has("setquota -P 20000 0 0 0 0 " + cfg.QuotaMount) {
-		t.Errorf("%v", fx.calls)
-	}
-}
-
-func TestTheMigrationGetsNoScratch(t *testing.T) {
-	s, fx, _ := newSys(t)
-	ctx := context.Background()
-	if err := s.EnsureUser(ctx, "web-a"); err != nil {
-		t.Fatal(err)
-	}
-	d := desc("web-a")
-	d.ScratchGiB = 5
-	fx.calls = nil
-	if err := s.Migrate(ctx, "web-a", image, d, nil); err != nil {
-		t.Fatal(err)
-	}
-	if fx.has(":/scratch") {
-		t.Errorf("%v", fx.calls)
-	}
 }
 
 func TestTheOldVersionStopsFirstAndNothingOfItIsLeft(t *testing.T) {

@@ -1,10 +1,7 @@
 # Copy to terraform.tfvars (gitignored).
-subscription_id  = "<subscription id>"
+subscription_id     = "<subscription id>"
 resource_group_name = "<resource group name, chosen by the owner>"
-name             = "<codename of the deployment>"
-location         = "<region>"
-admin_public_key = "<ssh public key>"
-# The CDN's published IPv4 ranges (fetch them from the CDN's documentation when applying).
-cdn_ipv4_ranges = ["192.0.2.0/24"]
-# Create the small public-read account for the federation signer's public key (RUNBOOK.md section 14). Leave off until it is wanted.
+name                = "<codename of the deployment>"
+location            = "<region>"
+# Create the small public-read account for the federation signer's public key (RUNBOOK.md, "The federation signer"). Off until wanted.
 # issuer_account = true

@@ -28,61 +28,6 @@ variable "name" {
   }
 }
 
-variable "admin_username" {
-  description = "The VM's administrator account. There is no inbound SSH and no password; the account exists because the platform requires one."
-  type        = string
-  default     = "azureadmin"
-}
-
-variable "admin_public_key" {
-  description = "SSH public key for the administrator account (the platform requires one; port 22 is closed)."
-  type        = string
-}
-
-variable "vm_size" {
-  description = "An Arm burstable size with 2 vCPU and 4 GiB (re-check the name, availability and price in the region first)."
-  type        = string
-  default     = "Standard_B2pls_v2"
-}
-
-variable "image" {
-  description = "Debian stable arm64 marketplace image."
-  type = object({
-    publisher = string
-    offer     = string
-    sku       = string
-    version   = string
-  })
-  default = {
-    publisher = "debian"
-    offer     = "debian-13"
-    sku       = "13-arm64"
-    version   = "latest"
-  }
-}
-
-variable "os_disk_gb" {
-  description = "OS disk size. The OS disk is disposable: it is rebuilt from this layer and converge."
-  type        = number
-  default     = 32
-}
-
-variable "data_disk_gb" {
-  description = "Data disk size: Postgres, the apps' data directories, the host's state and the pre-migration dumps."
-  type        = number
-  default     = 64
-}
-
-variable "cdn_ipv4_ranges" {
-  description = "The CDN's published IPv4 ranges: the only sources the network security group lets reach port 443 (D15)."
-  type        = list(string)
-
-  validation {
-    condition     = length(var.cdn_ipv4_ranges) > 0 && alltrue([for r in var.cdn_ipv4_ranges : can(cidrhost(r, 0))])
-    error_message = "cdn_ipv4_ranges must be a non-empty list of CIDR ranges."
-  }
-}
-
 variable "image_retention_days" {
   description = "Image archives older than this are deleted from the images container."
   type        = number
@@ -96,7 +41,7 @@ variable "backup_retention_days" {
 }
 
 variable "issuer_account" {
-  description = "Create the small public-read storage account that holds the federation signer's public key (WORKERS.md, RUNBOOK.md section 14). Off by default: nothing is created, and no part of the platform is public, until the owner asks."
+  description = "Create the small public-read storage account that holds the federation signer's public key (WORKERS.md, RUNBOOK.md section 12). Off by default: nothing is created, and no part of the platform is public, until the owner asks."
   type        = bool
   default     = false
 }

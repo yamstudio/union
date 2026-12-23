@@ -1,0 +1,14 @@
+# systemd shares the root mount on a machine but not in a container. Without this a sandboxed service (the deploy helper) never sees the
+# /run/user/<uid> mounts made after it started.
+[Unit]
+Description=shared root mount
+DefaultDependencies=no
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mount --make-rshared /
+
+[Install]
+WantedBy=sysinit.target
