@@ -2,7 +2,7 @@
 // `podman run` flags (taken from internal/host, not copied), a throwaway Postgres on a unix socket, the migration twice, then the
 // app and its health path over its own socket. It needs rootless podman and changes nothing outside a temporary directory and its own
 // containers. A tenant runs it in CI and on a laptop; it stands in for the platform's checks, not for the platform: the app runs as
-// the invoking user, Postgres trusts the socket (the platform uses peer authentication) and no firewall or quota applies.
+// the invoking user, Postgres trusts the socket (the platform uses peer authentication) and no firewall applies.
 //
 //	union-contract [-env-file FILE] [-postgres-image REF] [-keep] IMAGE-ARCHIVE
 //
@@ -136,7 +136,7 @@ func run() int {
 	if d.Batch() {
 		class = descriptor.ClassBatch
 	}
-	pass("descriptor: label %q, class %s, database %s, memory %d MiB, health %s, stop timeout %d s, scratch %d GiB, token file %t", d.Label, class, d.Database, d.MemoryMiB, d.HealthPath, d.StopTimeout(), d.ScratchGiB, d.Azure)
+	pass("descriptor: label %q, class %s, database %s, memory %d MiB, health %s, stop timeout %d s, token file %t", d.Label, class, d.Database, d.MemoryMiB, d.HealthPath, d.StopTimeout(), d.Azure)
 	env, err := readEnvFile(*envFile)
 	if err == nil {
 		err = request.ValidEnv(env)
@@ -146,7 +146,7 @@ func run() int {
 		return 1
 	}
 
-	// 2. A scratch layout shaped like the host's, then the platform's own flags for it.
+	// 2. A temporary layout shaped like the host's, then the platform's own flags for it.
 	tmp, err := os.MkdirTemp("", "union-contract-")
 	if err != nil {
 		failf("%v", err)
@@ -157,7 +157,6 @@ func run() int {
 	}
 	cfg := host.Defaults("example.com", host.OSExec{})
 	cfg.AppsDir, cfg.RunDir, cfg.PGSocketDir = filepath.Join(tmp, "apps"), filepath.Join(tmp, "run"), filepath.Join(tmp, "pg")
-	cfg.ScratchDir = filepath.Join(tmp, "scratch")
 	cfg.AzureDir = filepath.Join(tmp, "azure")
 	cfg.ProbeTimeout = *timeout
 	sys, err := host.New(cfg)
@@ -165,7 +164,7 @@ func run() int {
 		failf("%v", err)
 		return 1
 	}
-	for _, p := range []string{filepath.Join(cfg.AppsDir, d.Label), filepath.Join(cfg.ScratchDir, d.Label), filepath.Join(cfg.RunDir, d.Label), cfg.PGSocketDir} {
+	for _, p := range []string{filepath.Join(cfg.AppsDir, d.Label), filepath.Join(cfg.RunDir, d.Label), cfg.PGSocketDir} {
 		if err := os.MkdirAll(p, 0o777); err != nil {
 			failf("%v", err)
 			return 1
@@ -218,7 +217,7 @@ func run() int {
 	}
 	pass("image loaded")
 	if arch, err := r.podman(nil, "image", "inspect", "--format", "{{.Architecture}}", "--", image); err == nil && strings.TrimSpace(arch) != runtime.GOARCH {
-		failf("the image is %s but this machine is %s, so it cannot run here: use a runner of the image's architecture (the platform host is arm64), or qemu-user with binfmt", strings.TrimSpace(arch), runtime.GOARCH)
+		failf("the image is %s but this machine is %s, so it cannot run here: use a runner of the image's architecture (the platform host is amd64), or qemu-user with binfmt", strings.TrimSpace(arch), runtime.GOARCH)
 		return 1
 	}
 	ca, err := sys.ContainerArgs(d.Label, image, d, ef)

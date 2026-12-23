@@ -5,8 +5,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/x509"
-	"encoding/pem"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -56,24 +54,6 @@ func memory(string) (uint64, uint64, error) {
 	return avail, total, nil
 }
 
-func certDays(path string) func() (int, error) {
-	return func() (int, error) {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return 0, err
-		}
-		blk, _ := pem.Decode(b)
-		if blk == nil {
-			return 0, fmt.Errorf("not pem")
-		}
-		c, err := x509.ParseCertificate(blk.Bytes)
-		if err != nil {
-			return 0, err
-		}
-		return int(time.Until(c.NotAfter).Hours() / 24), nil
-	}
-}
-
 // recentFailures counts failed and refused audit events of the deploy service in the last quarter hour.
 func recentFailures(ctx context.Context) (int, error) {
 	c := exec.CommandContext(ctx, "journalctl", "-u", "union-deploy-api", "-u", "union-deploy-helper", "--since", "-15min", "-o", "cat", "--no-pager")
@@ -108,10 +88,9 @@ func main() {
 		os.Exit(1)
 	}
 	checks := []health.Check{
-		health.FreeSpace("root disk", "/", 10, statfs),
-		health.FreeSpace("data disk", "/var/lib/union", 10, statfs),
+		health.FreeSpace("container disk", "/", 10, statfs),
+		health.FreeSpace("state volume", "/var/lib/union", 10, statfs),
 		health.FreeSpace("memory", "", 5, memory),
-		health.CertDays("origin certificate", certDays("/etc/union/tls/origin.crt"), 3),
 		health.Command("postgres", true, func(ctx context.Context) error { return exec.CommandContext(ctx, "pg_isready", "-q").Run() }),
 		health.Command("failed units", false, func(ctx context.Context) error {
 			var out bytes.Buffer
@@ -125,12 +104,9 @@ func main() {
 			}
 			return nil
 		}),
-	}
-	checks = append(checks,
-		health.RebootRequired("reboot", "/var/run/reboot-required", time.Now, 72*time.Hour),
 		health.ConvergeVerified("converge verification", "/var/lib/union/converge-verify", time.Now, 45*24*time.Hour),
 		health.FailureBurst("deploy failures", recentFailures, 10),
-	)
+	}
 	labels, err := st.Labels()
 	if err != nil {
 		log.Error("labels", "err", err.Error())

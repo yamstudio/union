@@ -42,8 +42,6 @@ func main() {
 	maxNS := flag.Int("max-namespaces", 16, "most labels the platform will bind")
 	storeCap := flag.Int("store-cap-mib", 3072, "one namespace's image store, counting the incoming archive")
 	dataCap := flag.Int("data-cap-mib", 5120, "one namespace's data directory (checked at deploy time)")
-	maxScratch := flag.Int("max-scratch-gib", descriptor.DefaultCaps.ScratchGiB, "platform cap on one app's scratch space")
-	scratchTotal := flag.Int("scratch-total-gib", 45, "all apps' scratch space together")
 	flag.Parse()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	die := func(msg string, err error) {
@@ -71,17 +69,16 @@ func main() {
 	}
 	hc := host.Defaults(cfg.Domain, host.OSExec{})
 	hc.SubIDBase, hc.SubIDSize, hc.StorageDriver, hc.ProbeTimeout = uint32(*subBase), uint32(*subSize), *driver, *probe
-	hc.DataQuotaMiB = *dataCap
 	sys, err := host.New(hc)
 	if err != nil {
 		die("host layer", err)
 	}
-	id := &identity.Source{Endpoint: cfg.IdentityEndpoint}
+	id := &identity.Source{ClientID: cfg.IdentityClientID, CredentialFile: cfg.IdentityCredential, TokenURL: cfg.TokenURL}
 	h := &helper.Helper{
 		Cfg: helper.Config{
 			Blob:    &blob.Client{Base: cfg.ImagesURL, Token: id.Token, MaxBytes: 2 << 30},
-			WorkDir: *work, Caps: descriptor.Caps{WebMemoryMiB: *maxMem, BatchMemoryMiB: *maxBatchMem, ScratchGiB: *maxScratch}, Scan: descriptor.DefaultLimits,
-			MaxNamespaces: *maxNS, StoreCapMiB: *storeCap, DataCapMiB: *dataCap, ScratchTotalGiB: *scratchTotal,
+			WorkDir: *work, Caps: descriptor.Caps{WebMemoryMiB: *maxMem, BatchMemoryMiB: *maxBatchMem}, Scan: descriptor.DefaultLimits,
+			MaxNamespaces: *maxNS, StoreCapMiB: *storeCap, DataCapMiB: *dataCap,
 		},
 		Sys: sys, State: st, Log: log,
 	}
@@ -109,13 +106,13 @@ func main() {
 }
 
 // backupMain serves `backup` (every namespace database to the backups container) and `restore <label> <label>/<timestamp>.dump`. Both
-// run as root on the host, from a timer or by the owner through the platform's run-command; neither opens a socket.
+// run as root on the host, from a timer or by the owner; neither opens a socket.
 func backupMain() int {
 	mode := os.Args[1]
 	fs := flag.NewFlagSet(mode, flag.ExitOnError)
 	confPath := fs.String("config", "/etc/union/deploy.conf", "configuration file")
 	stateDir := fs.String("state", "/var/lib/union/state", "state directory")
-	work := fs.String("work", "/var/lib/union/work", "scratch directory")
+	work := fs.String("work", "/var/lib/union/work", "working directory")
 	_ = fs.Parse(os.Args[2:])
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	cfg, err := config.Load(*confPath)
@@ -141,7 +138,7 @@ func backupMain() int {
 		log.Error("host layer", "err", err.Error())
 		return 1
 	}
-	id := &identity.Source{Endpoint: cfg.IdentityEndpoint}
+	id := &identity.Source{ClientID: cfg.IdentityClientID, CredentialFile: cfg.IdentityCredential, TokenURL: cfg.TokenURL}
 	b := &helper.Backup{Sys: sys, State: st, Blob: &blob.Client{Base: cfg.BackupsURL, Token: id.Token, MaxBytes: 20 << 30}, Work: *work, Log: log}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

@@ -9,27 +9,30 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
 
 // Config is the validated service configuration.
 type Config struct {
-	Issuer           string // exact token issuer
-	JWKSURL          string // the tenant's signing keys
-	Audiences        []string
-	ImagesURL        string // https URL of the images container
-	BackupsURL       string // optional: https URL of the backups container (empty: no offsite backup)
-	Domain           string // public wildcard domain
-	IdentityEndpoint string // optional: instance metadata token endpoint
-	Listen           string // loopback address the parser listens on
+	Issuer     string // exact token issuer
+	JWKSURL    string // the tenant's signing keys
+	Audiences  []string
+	ImagesURL  string // https URL of the images container
+	BackupsURL string // optional: https URL of the backups container (empty: no offsite backup)
+	Domain     string // public wildcard domain
+	// The host signs in to Entra as this app registration, with a certificate.
+	IdentityClientID   string
+	IdentityCredential string // PEM file: private key and certificate
+	TokenURL           string
+	Listen             string // loopback address the parser listens on
 }
 
 var (
 	guidRE   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	domainRE = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$`)
 	httpsRE  = regexp.MustCompile(`^https://[a-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$`)
-	httpRE   = regexp.MustCompile(`^http://169\.254\.169\.254(/[a-z0-9/_-]*)?$|^http://127\.0\.0\.1:[0-9]{1,5}(/[a-z0-9/_-]*)?$`)
 	listenRE = regexp.MustCompile(`^127\.0\.0\.1:[0-9]{2,5}$`)
 	audRE    = regexp.MustCompile(`^api://[A-Za-z0-9._-]{1,128}$`)
 )
@@ -70,7 +73,7 @@ func Read(r io.Reader) (Config, error) {
 
 // Parse validates a key map.
 func Parse(kv map[string]string) (Config, error) {
-	known := map[string]bool{"tenant": true, "audience-uri": true, "audience-id": true, "images-url": true, "backups-url": true, "domain": true, "login-url": true, "identity-endpoint": true, "listen": true}
+	known := map[string]bool{"tenant": true, "audience-uri": true, "audience-id": true, "images-url": true, "backups-url": true, "domain": true, "login-url": true, "identity-client-id": true, "identity-credential": true, "listen": true}
 	for k := range kv {
 		if !known[k] {
 			return Config{}, fmt.Errorf("config: unknown key %s", k)
@@ -107,12 +110,11 @@ func Parse(kv map[string]string) (Config, error) {
 		return c, errors.New("config: domain")
 	}
 	c.Domain = kv["domain"]
-	if v := kv["identity-endpoint"]; v != "" {
-		if !httpRE.MatchString(v) && !httpsRE.MatchString(v) {
-			return c, errors.New("config: identity-endpoint")
-		}
-		c.IdentityEndpoint = v
+	if !guidRE.MatchString(kv["identity-client-id"]) || !filepath.IsAbs(kv["identity-credential"]) {
+		return c, errors.New("config: identity-client-id and identity-credential")
 	}
+	c.IdentityClientID, c.IdentityCredential = kv["identity-client-id"], kv["identity-credential"]
+	c.TokenURL = login + "/" + kv["tenant"] + "/oauth2/v2.0/token"
 	c.Listen = kv["listen"]
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8480"

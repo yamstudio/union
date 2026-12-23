@@ -26,7 +26,7 @@ type Backup struct {
 	Sys   BackupSystem
 	State *state.Table
 	Blob  *blob.Client
-	Work  string // scratch directory (root-only) for a fetched backup
+	Work  string // directory (root-only) for a fetched backup
 	Log   *slog.Logger
 }
 

@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-var testCaps = Caps{WebMemoryMiB: 256, BatchMemoryMiB: 1024, ScratchGiB: 40}
+var testCaps = Caps{WebMemoryMiB: 256, BatchMemoryMiB: 1024}
 
 func good() map[string]string {
 	return map[string]string{"union.label": "web-a", "union.database": "postgres", "union.health-path": "/health", "union.memory": "512",
@@ -54,19 +54,6 @@ func TestClassAndStopTimeout(t *testing.T) {
 	d, err = FromLabels(map[string]string{"union.label": "ab", "union.database": "none", "union.class": "batch"}, testCaps)
 	if err != nil || d.MemoryMiB != DefaultMemoryMiB {
 		t.Fatalf("%+v %v", d, err)
-	}
-}
-
-func TestScratch(t *testing.T) {
-	for in, want := range map[string]int{"1": 1, "40": 40, "500": 40} {
-		l := good()
-		l["union.scratch"] = in
-		if d, err := FromLabels(l, testCaps); err != nil || d.ScratchGiB != want {
-			t.Errorf("%s: %+v %v", in, d, err)
-		}
-	}
-	if d, err := FromLabels(good(), testCaps); err != nil || d.ScratchGiB != 0 {
-		t.Fatalf("an image without the label has no scratch space: %+v %v", d, err)
 	}
 }
 
@@ -114,8 +101,6 @@ func TestRefuses(t *testing.T) {
 		"azure one":            mod("union.azure", "1"),
 		"azure capitalised":    mod("union.azure", "True"),
 		"azure empty":          mod("union.azure", ""),
-		"scratch zero":         mod("union.scratch", "0"),
-		"scratch with a unit":  mod("union.scratch", "40G"),
 		"migrate relative":     mod("union.migrate", "app/migrate"),
 		"migrate dotdot":       mod("union.migrate", "/app/../bin/sh"),
 		"migrate with space":   mod("union.migrate", "/app/migrate --x"),

@@ -1,5 +1,5 @@
 // Package state is the helper's private host state: the label table (label to namespace, trust on first use) and the per-namespace
-// last-good record. It lives on the data disk, root only. Names reaching the filesystem are validated here again, whoever calls.
+// last-good record. It lives on the state volume, root only. Names reaching the filesystem are validated here again, whoever calls.
 package state
 
 import (

@@ -113,7 +113,7 @@ var (
 	ErrFull = errors.New("too many active deployments")
 )
 
-// Store is an in-memory job table. A restart loses history, not host state: the helper's records live on the data disk.
+// Store is an in-memory job table. A restart loses history, not host state: the helper's records live on the state volume.
 type Store struct {
 	mu        sync.Mutex
 	jobs      map[string]*Job

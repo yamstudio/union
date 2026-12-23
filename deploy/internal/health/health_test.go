@@ -74,12 +74,6 @@ func TestChecks(t *testing.T) {
 	if r := FreeSpace("d", "/", 10, stat(0, 0))(context.Background()); r.OK || !r.Fatal || r.Detail != "cannot stat" {
 		t.Errorf("a filesystem reporting no size: %+v", r)
 	}
-	if r := CertDays("c", func() (int, error) { return 3, nil }, 7)(context.Background()); r.OK {
-		t.Error("expiring cert passed")
-	}
-	if r := CertDays("c", func() (int, error) { return 0, errors.New("x") }, 7)(context.Background()); r.OK {
-		t.Error("missing cert passed")
-	}
 	if r := Command("pg", true, func(context.Context) error { return errors.New("down") })(context.Background()); r.OK {
 		t.Error("failed command passed")
 	}
@@ -102,24 +96,6 @@ func TestAppCheckIsNeverFatalAndFollowsStatus(t *testing.T) {
 	}
 	if r := App("x", filepath.Join(dir, "none"), "/health", "h")(context.Background()); r.OK || r.Fatal {
 		t.Errorf("missing socket: %+v", r)
-	}
-}
-
-func TestRebootRequired(t *testing.T) {
-	now := time.Now()
-	p := filepath.Join(t.TempDir(), "reboot-required")
-	chk := RebootRequired("reboot", p, func() time.Time { return now }, 72*time.Hour)
-	if r := chk(context.Background()); !r.OK || r.Fatal {
-		t.Errorf("nothing pending: %+v", r)
-	}
-	os.WriteFile(p, nil, 0o644)
-	os.Chtimes(p, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
-	if r := chk(context.Background()); !r.OK || r.Fatal {
-		t.Errorf("a recent pending reboot is the night window's job: %+v", r)
-	}
-	os.Chtimes(p, now.Add(-80*time.Hour), now.Add(-80*time.Hour))
-	if r := chk(context.Background()); r.OK || r.Fatal {
-		t.Errorf("an overdue reboot must show, never as fatal: %+v", r)
 	}
 }
 
