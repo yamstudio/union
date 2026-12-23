@@ -38,28 +38,66 @@ resource "azuread_service_principal" "api" {
   app_role_assignment_required = true
 }
 
-# The host's identity: read on the images container and on the edge material, and nothing else.
-resource "azurerm_role_assignment" "host_images_read" {
-  scope                = var.images_container_id
-  role_definition_name = "Storage Blob Data Reader"
-  principal_id         = var.host_principal_id
+# The host's identity: an app registration that signs in with a certificate. The private key is created on the host and never leaves
+# it; only the certificate is supplied here.
+resource "azuread_application" "host" {
+  display_name     = "${var.api_name}-host"
+  sign_in_audience = "AzureADMyOrg"
 }
 
-resource "azurerm_role_assignment" "host_edge_read" {
-  scope                = var.edge_container_id
+resource "azuread_service_principal" "host" {
+  client_id = azuread_application.host.client_id
+}
+
+resource "azuread_application_certificate" "host" {
+  application_id = azuread_application.host.id
+  type           = "AsymmetricX509Cert"
+  value          = var.host_certificate
+}
+
+# Read on the images container, and nothing on the rest of the account but its own backups.
+resource "azurerm_role_assignment" "host_images" {
+  scope                = var.images_container_id
   role_definition_name = "Storage Blob Data Reader"
-  principal_id         = var.host_principal_id
+  principal_id         = azuread_service_principal.host.object_id
+}
+
+# Grants of identities that no longer exist. A delete lock on the storage account covers the role assignments beneath it, so they are
+# only dropped from state.
+removed {
+  from = azurerm_role_assignment.host_images_read
+  lifecycle { destroy = false }
+}
+
+removed {
+  from = azurerm_role_assignment.host_edge_read
+  lifecycle { destroy = false }
+}
+
+removed {
+  from = azurerm_role_assignment.host_backups_write
+  lifecycle { destroy = false }
+}
+
+removed {
+  from = azurerm_role_assignment.host_backups_read
+  lifecycle { destroy = false }
+}
+
+removed {
+  from = azurerm_role_assignment.publisher_edge_write
+  lifecycle { destroy = false }
 }
 
 # Offsite backup (optional). The host creates backups with the write-only role (no read, no delete: it cannot erase history) and may
 # read them back, which a restore the owner starts needs; the host already holds every database in the clear, so reading its own
 # backups adds no exposure. The container is versioned and expires old blobs by a lifecycle rule in the platform layer.
-resource "azurerm_role_assignment" "host_backups_write" {
+resource "azurerm_role_assignment" "host_backup_create" {
   count = var.backups_container_id == null ? 0 : 1
   scope = var.backups_container_id
   # The full resource id of the definition: the data source's `role_definition_id` is the bare GUID, which Azure refuses.
   role_definition_id = one(data.azurerm_role_definition.image_writer[*].id)
-  principal_id       = var.host_principal_id
+  principal_id       = azuread_service_principal.host.object_id
   lifecycle {
     precondition {
       condition     = var.image_writer_role_name != null
@@ -74,46 +112,11 @@ data "azurerm_role_definition" "image_writer" {
   scope = var.backups_container_id
 }
 
-resource "azurerm_role_assignment" "host_backups_read" {
+resource "azurerm_role_assignment" "host_backup_read" {
   count                = var.backups_container_id == null ? 0 : 1
   scope                = var.backups_container_id
   role_definition_name = "Storage Blob Data Reader"
-  principal_id         = var.host_principal_id
-}
-
-# The release publisher: the identity behind the release workflow's `publish` job. It trusts one GitHub environment of one repository
-# (the environment's required reviewer is the human gate) and can write blobs in the edge container and nowhere else. It holds no
-# secret: GitHub's OIDC token is exchanged for an Entra token. It is not an app's deploy identity and is not granted the deploy role.
-resource "azuread_application" "publisher" {
-  display_name     = "${var.api_name}-publish"
-  sign_in_audience = "AzureADMyOrg"
-}
-
-resource "azuread_service_principal" "publisher" {
-  client_id = azuread_application.publisher.client_id
-}
-
-resource "azuread_application_federated_identity_credential" "publisher" {
-  application_id = azuread_application.publisher.id
-  display_name   = "github-${var.publish_environment}"
-  description    = "The release workflow's publish job, in the ${var.publish_environment} environment."
-  audiences      = ["api://AzureADTokenExchange"]
-  issuer         = "https://token.actions.githubusercontent.com"
-  subject        = "repo:${coalesce(var.github_subject_repository, var.github_repository)}:environment:${var.publish_environment}"
-}
-
-# Contributor on the edge container, limited by a condition to blobs under bin/: the publisher cannot overwrite or delete the origin
-# certificate or the client CA. (Reads and listings are not conditioned.)
-locals {
-  blob_actions = "Microsoft.Storage/storageAccounts/blobServices/containers/blobs"
-}
-
-resource "azurerm_role_assignment" "publisher_edge_write" {
-  scope                = var.edge_container_id
-  role_definition_name = "Storage Blob Data Contributor"
-  principal_id         = azuread_service_principal.publisher.object_id
-  condition_version    = "2.0"
-  condition            = "((!(ActionMatches{'${local.blob_actions}/write'}) AND !(ActionMatches{'${local.blob_actions}/add/action'}) AND !(ActionMatches{'${local.blob_actions}/delete'})) OR @Resource[${local.blob_actions}:path] StringStartsWith 'bin/')"
+  principal_id         = azuread_service_principal.host.object_id
 }
 
 data "azuread_client_config" "current" {}

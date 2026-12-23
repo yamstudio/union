@@ -1,5 +1,5 @@
 #!/usr/bin/env zsh
-# Static checks on the federation issuer's public account (WORKERS.md, RUNBOOK.md section 14). Whoever can write the key list decides which
+# Static checks on the federation issuer's public account (WORKERS.md, RUNBOOK.md section 12). Whoever can write the key list decides which
 # key Entra trusts, so the host's identity must hold no role on that account, and it must be the only public thing: the main account stays
 # closed. A plan cannot show the absence of a grant a later edit adds, so the text of both layers is checked here.
 emulate -L zsh
