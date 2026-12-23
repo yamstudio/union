@@ -16,11 +16,8 @@ terraform {
     }
   }
 
-  # Partial configuration: the real values come from a gitignored backend.hcl (see backend.hcl.example).
-  # State lives in an Entra-only blob container, authenticated with the owner's own login.
-  backend "azurerm" {
-    use_azuread_auth = true
-  }
+  # State is a local file outside the working tree; the gitignored backend.hcl gives its path (see backend.hcl.example).
+  backend "local" {}
 }
 
 provider "azuread" {}

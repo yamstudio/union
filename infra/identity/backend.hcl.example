@@ -1,6 +1,3 @@
 # Copy to backend.hcl (gitignored) and fill in; used with: terraform init -backend-config=backend.hcl
-resource_group_name  = "<resource group of the state storage account>"
-storage_account_name = "<state storage account>"
-container_name       = "tfstate-identity"
-key                  = "<codename>.tfstate"
-subscription_id      = "<subscription id>"
+# An absolute path outside the working tree (~ is not expanded). The file can hold sensitive values: mode 600.
+path = "/home/<you>/.local/share/tfstate/union-identity.tfstate"

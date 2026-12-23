@@ -7,6 +7,7 @@ Placeholders: `<name>` is the codename ([NAMING.md](NAMING.md)), `<rg>` the reso
 ## 0. Where private values live
 
 - `terraform.tfvars` in each layer directory (gitignored), and `backend.hcl` and `backend-identity.hcl` in `~/.config/union/` (mode 600).
+- Each layer's Terraform state is a local file outside the working tree (its backend file gives the path), mode 600. It is the only current copy, so back it up encrypted after every apply.
 - A private copy of `host.env` (section 5) and of the tunnel's credentials file, in the same place. They are needed again if the volumes are lost.
 - `~/.config/union/private-terms` (one term per line) feeds the data guard. Add every derived name there as it appears.
 - Run `scripts/check-no-data.zsh -a` before every commit.
@@ -26,10 +27,8 @@ Starting the container when the host boots is the host's own job (a user unit th
 ## 2. The platform layer
 
 1. Copy `infra/platform/terraform.tfvars.example` to `terraform.tfvars` and fill it in.
-2. The first apply has no state account yet, so it uses local state: add an untracked `backend_override.tf` containing `terraform { backend "local" {} }`, then `terraform init -reconfigure`, `terraform plan -out`, read the plan, `terraform apply <plan>`.
-3. Write `~/.config/union/backend.hcl` from `backend.hcl.example` (container `tfstate-platform`).
-4. Delete `backend_override.tf` and run `terraform init -migrate-state -force-copy -backend-config=<backend.hcl>`. The layer grants the applying login data rights on the two state containers only; the role takes a few minutes, so retry on a 403.
-5. `terraform plan` must say no changes. Then delete the old local state file.
+2. Write `~/.config/union/backend.hcl` from `backend.hcl.example`, with a state path ending in `union-platform.tfstate`.
+3. Under `umask 077`: `terraform init -backend-config=<backend.hcl>`, `terraform plan -out`, read the plan, `terraform apply <plan>`.
 
 The storage account is named `<name>stg`; if that name is taken anywhere in Azure, pick another suffix.
 
@@ -50,7 +49,7 @@ The first start creates the volumes, a database cluster and the host's identity 
 
 1. Read the host's certificate: `podman exec union cat /etc/union/identity.crt`. It is public; its key stays on the volume.
 2. Fill in `infra/identity/terraform.tfvars`: `api_name` (the codename), the certificate as `host_certificate`, and the platform outputs the example file names.
-3. `backend-identity.hcl` is the platform's backend file with container `tfstate-identity`. Then init, plan, read, apply.
+3. Write `backend-identity.hcl` the same way, with a state path ending in `union-identity.tfstate`. Then init, plan, read, apply.
 
 ## 5. Settings
 
