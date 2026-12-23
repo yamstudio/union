@@ -1,15 +1,15 @@
 #!/usr/bin/env zsh
-# Runs the real converge bundle in a throwaway Debian stable container WITH systemd as PID 1, like the VM, and checks what it
-# promises: first run installs, second run changes nothing, verify passes, bad input and a tampered bundle are refused, only 443 is
-# reachable from another network (80 and others are not), per-uid egress denial binds, Postgres has no TCP listener, and spike S1:
-# a rootless child container started with --userns=keep-id authenticates to Postgres by peer uid over the mounted socket, another
-# user and a child without keep-id are refused.
-# It also drives a fake namespace through the real deploy services, installed by converge and reached through the edge (deploy/cmd/e2estub
-# stands in only for Entra's key endpoint, the storage service and the instance identity): first deploy, a second deploy, a failed health check restoring the previous version, a failed
-# migration, rollback, a label conflict, token forgeries over HTTP, and a failed first deployment that must not keep running.
-# Not proven here: the real Azure metadata address, the rootless network helper (S2), real certificates and CDN.
+# Builds the union image, runs it with ops/image/union-swap.sh as a host would, and checks what it promises: the first start configures
+# everything, a second converge changes nothing, verify passes, bad input is refused, no port is reachable from another network, per-uid
+# egress denial binds, Postgres has no TCP listener, and spike S1: a rootless child container started with --userns=keep-id authenticates
+# to Postgres by peer uid over the mounted socket, another user and a child without keep-id are refused.
+# It also drives a fake namespace through the real deploy services and the edge's socket (deploy/cmd/e2estub stands in only for Entra and
+# the storage service): first deploy, a second deploy, a failed health check restoring the previous version, a failed migration, rollback,
+# a label conflict, token forgeries over HTTP, and a failed first deployment that must not keep running. Last, it swaps the container for
+# a newer image and for a broken one: data, identity and the app survive the first, and the second is rolled back.
+# Not proven here: real Entra and storage, and the tunnel's connection to the CDN (its configuration is checked).
 #
-# Usage: ops/converge/test-container.zsh [-k]   (needs rootless podman and network; -k keeps the container for inspection)
+# Usage: ops/converge/test-container.zsh [-k]   (needs rootless podman and network; -k keeps the container and its volumes)
 emulate -L zsh
 setopt err_exit no_unset pipe_fail
 zmodload zsh/datetime
@@ -17,43 +17,45 @@ zmodload zsh/datetime
 typeset -a opt_k opt_h
 zparseopts -D -E -- k=opt_k h=opt_h
 if (( $#opt_h )); then
-  print -u2 -- "usage: ${0:t} [-k] [-h]   run the converge container test (-k keeps the container)"
+  print -u2 -- "usage: ${0:t} [-k] [-h]   run the container test (-k keeps the container and its volumes)"
   exit 0
 fi
 here=${0:A:h}
+repo=${here:h:h}
 tmp=$(mktemp -d)
-name=union-converge-test-$$
-image=localhost/union-converge-test:debian-stable
-child=localhost/union-converge-child:debian-stable
+name=union-test-$$
+image=localhost/union-test
+child=localhost/union-test-child:latest
+volumes=($name-{etc,state,apps,pg,pgconf,home})
 typeset -i fail=0
 cleanup() {
-  if (( ! $#opt_k )); then podman rm -f $name > /dev/null 2>&1 || true; fi
+  if (( ! $#opt_k )); then
+    podman rm -f $name > /dev/null 2>&1 || true
+    podman volume rm $volumes > /dev/null 2>&1 || true
+  fi
   rm -rf -- $tmp
 }
 trap cleanup EXIT
 
-$here/build-bundle.zsh $tmp/bundle.sh
-podman build -q -t $image -f $here/Containerfile.test $here > /dev/null
+podman build -q -t ${image}:product -f $repo/ops/image/Containerfile $repo > /dev/null
 podman build -q -t $child -f $here/Containerfile.child $here > /dev/null
-podman save -o $tmp/child.tar $child
-# The deploy harness and the fake app, as static binaries (Go runs in a container: it is not installed on the dev host).
+# The stub and the fake app, as static binaries (Go runs in a container: it is not installed on the dev host).
 mkdir -p $tmp/bin $tmp/appctx $tmp/blobs
-gover=$(sed -n 's/^toolchain go//p' ${here:h:h}/deploy/go.mod)
-podman run --rm -v ${here:h:h}/deploy:/src:ro,Z -v $tmp/bin:/out:Z -e CGO_ENABLED=0 -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod -w /src \
-  docker.io/library/golang:$gover sh -c 'for c in e2estub e2eapp union-deploy-api union-deploy-helper union-healthd union-signer; do go build -o /out/$c ./cmd/$c || exit 1; done' > /dev/null
-typeset -A binsha
-for b in union-deploy-api union-deploy-helper union-healthd union-signer; do binsha[$b]=$(sha256sum $tmp/bin/$b | cut -d' ' -f1); done
+podman save -o $tmp/child.tar $child
+gover=$(sed -n 's/^toolchain go//p' $repo/deploy/go.mod)
+podman run --rm -v $repo/deploy:/src:ro,Z -v $tmp/bin:/out:Z -e CGO_ENABLED=0 -e GOCACHE=/tmp/gocache -e GOMODCACHE=/tmp/gomod -w /src \
+  docker.io/library/golang:$gover sh -c 'for c in e2estub e2eapp; do go build -o /out/$c ./cmd/$c || exit 1; done' > /dev/null
 cp $tmp/bin/e2eapp $tmp/appctx/e2eapp
 cp $here/e2e-api.sh $tmp/e2e-api.sh
 oidA=11111111-1111-4111-8111-111111111111
 oidB=22222222-2222-4222-8222-222222222222
 mkdir -p $tmp/blobs/$oidA $tmp/blobs/$oidB
 typeset -A sha
-for spec in v1:e2eapp v2:e2eapp b1:e2eapp s1:e2eapp z1:e2eapp f1:e2efail; do  # version:label
+for spec in v1:e2eapp v2:e2eapp b1:e2eapp u1:e2eapp z1:e2eapp f1:e2efail; do  # version:label
   v=${spec%%:*}
   extra=()
   if [[ $v == b1 ]]; then extra=(--label union.class=batch --label union.memory=1024 --label union.stop-timeout=60); fi
-  if [[ $v == s1 ]]; then extra=(--label union.scratch=1); fi
+  if [[ $v == u1 ]]; then extra=(--label union.disk=1); fi
   if [[ $v == z1 ]]; then extra=(--label union.azure=true); fi
   # Every version carries the same tag, as an app's CI does: loading one takes the tag from the one before it.
   podman build -q --no-cache -t localhost/e2eapp:ci --build-arg VERSION=$v --build-arg LABEL=${spec#*:} $extra -f $here/Containerfile.app $tmp/appctx > /dev/null
@@ -61,78 +63,76 @@ for spec in v1:e2eapp v2:e2eapp b1:e2eapp s1:e2eapp z1:e2eapp f1:e2efail; do  # 
   sha[$v]=$(sha256sum $tmp/blob-$v.tar.gz | cut -d' ' -f1)
   for oid in $oidA $oidB; do cp $tmp/blob-$v.tar.gz $tmp/blobs/$oid/app-$v-${sha[$v]}.tar.gz; done
 done
-chmod -R a+rX $tmp/blobs $tmp/bin
-chmod 755 $tmp  # the container's root is this user; the bundle is public anyway
-chmod 644 $tmp/bundle.sh $tmp/child.tar
-
-# SYS_ADMIN inside the rootless user namespace: systemd needs it for unit sandboxes and `ip netns` needs it. A real VM has it.
-podman run -d --name $name --systemd=always --cap-add=SYS_ADMIN --cap-add=NET_ADMIN --security-opt unmask=/proc/sys --device /dev/net/tun -v $tmp:/ops:ro $image > /dev/null
-integer i
-for i in {1..30}; do
-  state=$(podman exec $name systemctl is-system-running 2> /dev/null || true)
-  if [[ $state == running || $state == degraded ]]; then break; fi
-  sleep 1
+chmod -R a+rX $tmp
+# Releases to swap between: two good ones, and one whose converge fails.
+for r in r1 r2; do
+  podman build -q -t ${image}:$r -f $here/Containerfile.test --build-arg BASE=${image}:product --build-arg OID_A=$oidA --build-arg OID_B=$oidB --build-arg RELEASE=$r $tmp > /dev/null
 done
+print -r -- "FROM ${image}:r2"$'\n''RUN printf "#!/bin/sh\nexit 1\n" > /opt/union/bin/converge' | podman build -q -t ${image}:broken -f - $tmp > /dev/null
 
 sh()  { podman exec $name bash -c "$1" }
 check() { # check <description> <command>
   if eval "$2" > /dev/null 2>&1; then print -- "PASS: $1"; else print -- "FAIL: $1"; fail=1; fi
 }
-bundle() { podman exec -e UNION_PATCH=dry-run $name bash /ops/bundle.sh "$@" }
-# A real host's root mount is shared, so mounts that logind makes later (/run/user/<uid>) appear inside sandboxed services. The nested
-# container's root is private; without this the sandboxed helper would see an empty /run/user/<uid>.
-sh 'mount --make-rshared /' > /dev/null
+converge() { podman exec $name /opt/union/bin/converge "$@" }
+converge_with() { podman exec -e "$1" $name /opt/union/bin/converge }  # one setting changed for this run
+# The resolver is a documentation address: nothing here may depend on one.
+swap() { UNION_NAME=$name UNION_DNS=192.0.2.53 $repo/ops/image/union-swap.sh ${image}:$1 }
 
-bundle > $tmp/run1.txt 2>&1 && rc=0 || rc=$?
-if (( rc )); then tail -15 $tmp/run1.txt >&2; fi
-check "first run succeeds" "[[ $rc == 0 ]]"
-check "first run installed packages, firewall, postgres config, update policy" \
-  "grep -q 'changed: packages' $tmp/run1.txt && grep -q 'nftables table union loaded' $tmp/run1.txt && grep -q 'union.conf' $tmp/run1.txt && grep -q 52union-unattended $tmp/run1.txt"
-check "second run changes nothing" "bundle > $tmp/run2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/run2.txt"
-check "verify passes" "bundle verify > $tmp/verify.txt 2>&1 && ! grep -q FAIL $tmp/verify.txt && grep -q 'only 443 is open' $tmp/verify.txt"
+swap r1 > $tmp/swap1.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -25 $tmp/swap1.txt >&2; fi
+check "the image starts and becomes healthy" "[[ $rc == 0 ]] && grep -q 'running ${image}:r1' $tmp/swap1.txt"
+sh 'journalctl -u union-converge -o cat --no-pager' > $tmp/run1.txt
+check "the first start wrote the firewall, the postgres config, the update policy, the edge and an identity" \
+  "grep -q 'nftables table union loaded' $tmp/run1.txt && grep -q 'union.conf' $tmp/run1.txt && grep -q 52union-unattended $tmp/run1.txt && grep -q 'nginx started' $tmp/run1.txt && grep -q 'changed: host identity certificate' $tmp/run1.txt"
+check "no private key in any output" "! grep -q 'PRIVATE KEY' $tmp/run1.txt"
+check "a second run changes nothing" "converge > $tmp/run2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/run2.txt"
+check "verify passes" "converge verify > $tmp/verify.txt 2>&1 && ! grep -q FAIL $tmp/verify.txt && grep -q 'ok: no inbound port is open' $tmp/verify.txt"
+sh 'systemctl --failed --plain --no-legend' > $tmp/failed.txt
+check "no unit failed at start" "[[ ! -s $tmp/failed.txt ]]"
+cat $tmp/failed.txt
+for a in postgres:990 union-tunnel:981 union-edge:982 union-deploy:983; do
+  check "${a%:*} has the image's fixed id" "[[ \"\$(sh 'id -u ${a%:*}; id -g ${a%:*}' | sort -u)\" == ${a#*:} ]]"
+done
 check "Postgres has memory reserved all the way up its cgroups, without a restart" "sh 'for g in system.slice system.slice/system-postgresql.slice system.slice/system-postgresql.slice/postgresql@*.service; do [[ \$(cat /sys/fs/cgroup/\$g/memory.low) == 268435456 ]] || exit 1; done'"
-check "sshd is disabled and not listening (the image ships it, as the cloud image does)" "! sh 'systemctl is-active --quiet ssh; ss -ltnH | grep -q :22' && grep -q 'ssh.* disabled' $tmp/run1.txt"
-check "the resolver drop-in turns off LLMNR and mDNS" "sh 'grep -q LLMNR=no /etc/systemd/resolved.conf.d/50-union.conf && grep -q MulticastDNS=no /etc/systemd/resolved.conf.d/50-union.conf'"
 # The listener check: a loopback listener with an interface suffix (what the resolver stub looks like) passes, a wildcard one fails.
 sh 'systemd-run -q --unit=lstub socat TCP-LISTEN:5300,bind=127.0.0.53,interface=lo,fork,reuseaddr EXEC:true; sleep 1' > /dev/null
-check "a loopback listener with an interface suffix is not a failure" "sh 'ss -ltnH | grep -q 127.0.0.53%lo:5300' && bundle verify > $tmp/vloop.txt 2>&1 && ! grep -q FAIL $tmp/vloop.txt"
+check "a loopback listener with an interface suffix is not a failure" "sh 'ss -ltnH | grep -q 127.0.0.53%lo:5300' && converge verify > $tmp/vloop.txt 2>&1 && ! grep -q FAIL $tmp/vloop.txt"
 sh 'systemctl stop lstub; systemd-run -q --unit=lwild socat TCP-LISTEN:5301,reuseaddr,fork EXEC:true; sleep 1' > /dev/null
-check "a wildcard listener fails verify" "! bundle verify > $tmp/vwild.txt 2>&1 && grep -q 'FAIL: no non-loopback TCP listener' $tmp/vwild.txt"
+check "a wildcard listener fails verify" "! converge verify > $tmp/vwild.txt 2>&1 && grep -q 'FAIL: no non-loopback TCP listener' $tmp/vwild.txt"
 sh 'systemctl stop lwild' > /dev/null
-check "print-edge-config prints the edge: closes unknown hosts, requires the client certificate" "bundle print-edge-config | grep -q 'return 444' && bundle print-edge-config | grep -q ssl_verify_client"
+check "print-edge-config prints the edge: closes unknown hosts, listens only on the socket" "converge print-edge-config > $tmp/edge.txt && grep -q 'return 444' $tmp/edge.txt && ! grep 'listen ' $tmp/edge.txt | grep -qv 'listen unix:/run/union-edge/edge.sock'"
 
 # Refusals.
-check "a bad domain is refused" "! podman exec -e UNION_EDGE_LABEL_DOMAIN='a/b' $name bash /ops/bundle.sh > $tmp/r1.txt 2>&1 && grep -q UNION_EDGE_LABEL_DOMAIN $tmp/r1.txt"
-check "a bad reboot window is refused" "! podman exec -e UNION_REBOOT_WINDOW=25:99 $name bash /ops/bundle.sh > $tmp/r2.txt 2>&1 && grep -q UNION_REBOOT_WINDOW $tmp/r2.txt"
-check "an unknown mode is refused" "! bundle frobnicate > $tmp/r3.txt 2>&1 && grep -q usage $tmp/r3.txt"
-sed '/^#PAYLOAD-BEGIN$/{n;s/^#\(.\)/#X/}' $tmp/bundle.sh > $tmp/tampered.sh
-check "a tampered bundle is refused" "! podman exec $name bash /ops/tampered.sh > $tmp/r4.txt 2>&1 && grep -q 'does not match its checksum' $tmp/r4.txt"
-check "a refused run changed nothing" "bundle > $tmp/run3.txt 2>&1 && grep -q 'converge: 0 change' $tmp/run3.txt"
+check "a bad domain is refused" "! converge_with UNION_EDGE_LABEL_DOMAIN='a/b' > $tmp/r1.txt 2>&1 && grep -q UNION_EDGE_LABEL_DOMAIN $tmp/r1.txt"
+check "a bad tunnel id is refused" "! converge_with UNION_TUNNEL_ID=mine > $tmp/r2.txt 2>&1 && grep -q UNION_TUNNEL_ID $tmp/r2.txt"
+check "an unknown mode is refused" "! converge frobnicate > $tmp/r3.txt 2>&1 && grep -q usage $tmp/r3.txt"
+sh 'echo "touch /tmp/ran" > /etc/union/host.env'
+check "a settings file with anything but settings is refused, and not run" "! converge > $tmp/r4.txt 2>&1 && grep -q 'host.env: every line must be' $tmp/r4.txt && ! sh 'test -e /tmp/ran'"
+sh 'rm /etc/union/host.env'
+check "a signer without the deploy service is refused" "! converge_with UNION_SIGNER_ISSUER=https://keys.example.net/union > $tmp/r5.txt 2>&1 && grep -q 'needs the deploy service' $tmp/r5.txt"
+check "a refused run changed nothing" "converge > $tmp/run3.txt 2>&1 && grep -q 'converge: 0 change' $tmp/run3.txt"
 
-# Network: another network namespace reaches 443 only, although 80, 8080 and 5432 are all listened on.
+# Network: another network namespace reaches no port, although each of these is listened on.
 sh 'ip netns add peer && ip link add vh type veth peer name vp && ip link set vp netns peer
     ip addr add 10.99.0.1/24 dev vh && ip link set vh up
     ip -n peer addr add 10.99.0.2/24 dev vp && ip -n peer link set vp up && ip -n peer link set lo up
     for p in 80 443 8080 5432; do systemd-run -q --unit=l$p socat TCP-LISTEN:$p,fork,reuseaddr SYSTEM:"echo hi"; done; sleep 1' > /dev/null
 reach() { sh "ip netns exec peer socat -T2 - TCP:10.99.0.1:$1,connect-timeout=2 < /dev/null | grep -q hi" }
-check "443 is reachable from another network" "reach 443"
-check "port 80 is closed" "! reach 80"
-check "port 8080 is closed" "! reach 8080"
-check "port 5432 is closed" "! reach 5432"
+sh 'nft insert rule inet union input tcp dport 8080 accept' > /dev/null
+check "a port the firewall lets through is reachable from another network (control)" "reach 8080"
+sh 'nft -f /etc/nftables.conf' > /dev/null
+for port in 80 443 8080 5432; do check "port $port is closed" "! reach $port"; done
 check "postgres has no TCP listener" "! sh 'ss -ltnH | grep -q :5432.*postgres'"
 
-# Per-uid egress denial (the metadata address stands in via a local address with the same rule path).
+# Per-uid egress denial (a link-local address on this host stands in for anything private around it).
 sh 'useradd -m -u 20001 -s /bin/bash s1app; useradd -m -u 20002 -s /bin/bash s1other
-    ip addr add 169.254.169.254/32 dev lo; ip addr add 168.63.129.16/32 dev lo
-    systemd-run -q --unit=lwire socat TCP-LISTEN:8082,bind=168.63.129.16,fork,reuseaddr SYSTEM:"echo wire"
-    systemd-run -q --unit=ldns socat TCP-LISTEN:53,bind=168.63.129.16,fork,reuseaddr SYSTEM:"echo dns"; systemd-run -q --unit=lmeta socat TCP-LISTEN:8081,bind=169.254.169.254,fork,reuseaddr SYSTEM:"echo meta"; sleep 1' > /dev/null
-check "root can reach the stand-in metadata address (control)" "sh 'socat -T2 - TCP:169.254.169.254:8081,connect-timeout=2 < /dev/null | grep -q meta'"
-check "an app uid cannot reach the metadata address" "! sh 'runuser -u s1app -- socat -T2 - TCP:169.254.169.254:8081,connect-timeout=2 < /dev/null | grep -q meta'"
-check "a system user outside the app range cannot reach the metadata address" "! sh 'runuser -u nobody -- socat -T2 - TCP:169.254.169.254:8081,connect-timeout=2 < /dev/null | grep -q meta'"
-check "root can reach the stand-in wire server (control)" "sh 'socat -T2 - TCP:168.63.129.16:8082,connect-timeout=2 < /dev/null | grep -q wire'"
-check "an app uid cannot reach the wire server's other ports" "! sh 'runuser -u s1app -- socat -T2 - TCP:168.63.129.16:8082,connect-timeout=2 < /dev/null | grep -q wire'"
-check "an app uid can still use the wire server's DNS port" "sh 'runuser -u s1app -- socat -T2 - TCP:168.63.129.16:53,connect-timeout=2 < /dev/null | grep -q dns'"
-check "DHCP replies are allowed in" "sh 'nft list chain inet union input | grep -q \"udp sport 67 udp dport 68 accept\"'"
+    ip addr add 169.254.169.254/32 dev lo
+    systemd-run -q --unit=lmeta socat TCP-LISTEN:8081,bind=169.254.169.254,fork,reuseaddr SYSTEM:"echo meta"; sleep 1' > /dev/null
+probe="socat -T2 - TCP:169.254.169.254:8081,connect-timeout=2 < /dev/null | grep -q meta"
+check "root can reach the stand-in link-local address (control)" "sh '$probe'"
+check "an app uid cannot reach it" "! sh 'runuser -u s1app -- $probe'"
+check "the tunnel's user cannot reach it" "! sh 'runuser -u union-tunnel -- $probe'"
 check "the denial counter counted the attempt" "sh 'nft list chain inet union output | grep -E \"169.254|denied_v4\" | grep -vq \"packets 0 \"'"
 
 # S1: peer authentication from a rootless child container.
@@ -144,9 +144,7 @@ asuser() { # asuser <user> <command...>
   uid=$(sh "id -u $u")
   podman exec $name runuser -u $u -- env XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus HOME=/home/$u "$@"
 }
-for u in s1app s1other; do
-  asuser $u bash -c 'mkdir -p ~/.config/containers; printf "[storage]\ndriver=\"vfs\"\n" > ~/.config/containers/storage.conf; podman load -qi /ops/child.tar' > /dev/null
-done
+for u in s1app s1other; do asuser $u podman load -qi /ops/child.tar > /dev/null; done
 psql_child() { # psql_child <os user> <role> <extra podman args>
   local u=$1 r=$2; shift 2
   asuser $u podman run --rm --network=none --security-opt label=disable -v /var/run/postgresql:/var/run/postgresql "$@" $child psql -h /var/run/postgresql -U $r -d $r -Atc 'select current_user'
@@ -164,118 +162,74 @@ for v in pg_user pg_group pg_stat_database pg_stat_activity; do
 done
 check "an app role cannot connect to the maintenance database" "! asuser s1app psql -h /var/run/postgresql -U s1app -d postgres -Atc 'select 1'"
 check "an app role cannot connect to another app's database" "! asuser s1other psql -h /var/run/postgresql -U s1other -d s1app -Atc 'select 1'"
-# Edge (D15): origin key and CSR, certificate and client CA from the owner, nginx requiring the per-zone client certificate.
-# Throwaway CAs stand in for the CDN's origin CA and for the owner's per-zone client CA.
-sh 'systemctl stop l80 l443 l8080 l5432 lmeta lwire ldns' > /dev/null
-check "no origin certificate yet: key and CSR exist, nginx stays stopped" "sh 'test -s /etc/union/tls/origin.key && test -s /etc/union/tls/origin.csr && ! systemctl is-active --quiet nginx && ! ss -ltn | grep -q :443'"
-check "the origin key is private to root" "[[ \"\$(sh 'stat -c %a /etc/union/tls/origin.key')\" == 600 ]]"
-sh 'mkdir -p /tmp/pki && cd /tmp/pki
-    mkca() { openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout $1.key -out $1.pem -subj /CN=$1 -days 30 2>/dev/null; }
-    mkca oca; mkca cca; mkca wca
-    mkclient() { openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout $1.key -out $1.csr -subj /CN=$1 2>/dev/null
-                 openssl x509 -req -in $1.csr -CA $2.pem -CAkey $2.key -CAcreateserial -days 30 -out $1.pem 2>/dev/null; }
-    mkclient client cca; mkclient wrongclient wca
-    sign() { # sign <csr> <san> <days> <out>
-      openssl x509 -req -in $1 -CA oca.pem -CAkey oca.key -CAcreateserial -days $3 -extfile <(printf "subjectAltName=$2") -out $4 2>/dev/null; }
-    sign /etc/union/tls/origin.csr "DNS:*.example.com,DNS:example.com" 30 origin.pem
-    sign /etc/union/tls/origin.csr "DNS:*.other.example" 30 origin-wrongname.pem
-    sign /etc/union/tls/origin.csr "DNS:*.example.com" 1 origin-short.pem
-    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout other.key -out other.csr -subj /CN=x 2>/dev/null
-    sign other.csr "DNS:*.example.com" 30 origin-wrongkey.pem
-    echo not a certificate > garbage.pem' > /dev/null
-edge() { podman exec -e UNION_PATCH=dry-run -e UNION_ORIGIN_CERT_FILE=/tmp/pki/${1} -e UNION_CLIENT_CA_FILE=/tmp/pki/cca.pem $name bash /ops/bundle.sh }
-for pair in wrongname:"does not cover" short:"expires within 7 days" wrongkey:"does not match this host" ; do
-  check "a ${pair%%:*} origin certificate is refused" "! edge origin-${pair%%:*}.pem > $tmp/e.txt 2>&1 && grep -q '${pair#*:}' $tmp/e.txt"
-done
-check "a non-certificate is refused" "! edge garbage.pem > $tmp/e.txt 2>&1 && grep -q 'not a certificate' $tmp/e.txt"
-check "refusals installed nothing" "! sh 'test -e /etc/union/tls/origin.crt'"
-edge origin.pem > $tmp/edge1.txt 2>&1 && rc=0 || rc=$?
-if (( rc )); then tail -8 $tmp/edge1.txt >&2; fi
-check "a valid certificate and client CA install and start nginx" "[[ $rc == 0 ]] && grep -q 'nginx started' $tmp/edge1.txt && grep -q 'origin certificate has' $tmp/edge1.txt"
-check "no private key in any output" "! grep -rq 'PRIVATE KEY' $tmp/edge1.txt $tmp/run1.txt"
-curl_edge() { # curl_edge <host> <client> <extra curl args>: through the real edge, trusting only the stand-in origin CA
-  local host=$1 client=$2; shift 2
-  sh "curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve $host:443:127.0.0.1 ${client:+--cert /tmp/pki/$client.pem --key /tmp/pki/$client.key} $* https://$host/healthz"
+sh 'systemctl stop l80 l443 l8080 l5432 lmeta' > /dev/null
+
+# The edge: nginx on a socket that only the tunnel's user can reach.
+edge() { # edge <host> <path> [curl args]: as the tunnel does
+  local host=$1 url=$2; shift 2
+  sh "runuser -u union-tunnel -- curl -sS --max-time 8 --unix-socket /run/union-edge/edge.sock $* http://$host$url"
 }
-check "the platform health answers 200 with the per-zone client certificate" "[[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
-check "no client certificate: the connection is closed" "! curl_edge union.example.com '' -o /dev/null"
-check "a client certificate from another CA is refused (never 200)" "[[ \"\$(curl_edge union.example.com wrongclient -o /dev/null -w %{http_code} || true)\" != 200 ]]"
-check "an unknown host with a valid client certificate: closed" "! curl_edge other.example.com client -o /dev/null"
-check "from another network, the edge answers with the client certificate" "sh 'ip netns exec peer curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:10.99.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -o /dev/null -w %{http_code} https://union.example.com/healthz' | grep -q 200"
-check "port 80 stays closed with nginx running" "! reach 80"
+code=(-o /dev/null -w '%{http_code}')
+check "the platform health answers 200 to the tunnel's user" "[[ \"\$(edge union.example.com /healthz $code)\" == 200 ]]"
+check "an app user cannot open the edge's socket" "! sh 'runuser -u s1app -- curl -sS --max-time 8 --unix-socket /run/union-edge/edge.sock http://union.example.com/healthz'"
+check "an unknown host is closed" "! edge other.example.com /healthz"
+check "nginx listens on no port" "! sh 'ss -ltnp | grep nginx'"
 check "nginx workers run as the unprivileged edge user" "sh 'ps -o user= -C nginx | sort -u | grep -qx union-edge'"
-check "the nginx version is hidden" "! sh 'curl -sSi --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz' | grep -qiE 'nginx/'"
-check "installing again changes nothing" "edge origin.pem > $tmp/edge2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/edge2.txt"
-check "a refused replacement leaves the edge serving" "! edge origin-wrongname.pem > /dev/null 2>&1 && [[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
+check "the nginx version is hidden" "edge union.example.com /healthz -i | grep -qi '^server: nginx' && ! edge union.example.com /healthz -i | grep -qiE 'nginx/'"
+sh 'kill -9 $(cat /run/nginx.pid); pkill -9 -x nginx; sleep 1; test -S /run/union-edge/edge.sock; systemctl reset-failed nginx; systemctl start nginx' > /dev/null || true
+check "the edge comes back after a crash that left its socket behind" "[[ \"\$(edge union.example.com /healthz $code)\" == 200 ]]"
 
-# Certificate and client CA read from storage with the host identity (stubs stand in for the identity endpoint and the blob service).
-sh 'mkdir -p /tmp/blob/edge && cd /tmp/pki
-    openssl x509 -req -in /etc/union/tls/origin.csr -CA oca.pem -CAkey oca.key -CAcreateserial -days 60 -extfile <(printf "subjectAltName=DNS:*.example.com,DNS:example.com") -out /tmp/blob/edge/origin.pem 2>/dev/null; cp cca.pem /tmp/blob/edge/client-ca.pem
-    cat > /tmp/blobd.sh <<"STUB"
-read -r method path rest; auth=no
-while read -r -t 1 line; do line=${line%$'"'"'\r'"'"'}; [[ -z $line ]] && break; [[ $line == "Authorization: Bearer tok-secret-123" ]] && auth=yes; done
-if [[ $auth != yes ]]; then printf "HTTP/1.0 403 Forbidden\r\n\r\n"; elif [[ -f /tmp/blob$path ]]; then printf "HTTP/1.0 200 OK\r\n\r\n"; cat /tmp/blob$path; else printf "HTTP/1.0 404 Not Found\r\n\r\n"; fi
-STUB
-    cat > /tmp/imds.sh <<"STUB"
-while read -r -t 1 line; do [[ ${#line} -le 1 ]] && break; done
-printf "HTTP/1.0 200 OK\r\n\r\n{\"access_token\":\"tok-secret-123\",\"expires_in\":\"3600\"}"
-STUB
-    systemd-run -q --unit=lblobd socat TCP-LISTEN:8090,bind=127.0.0.1,fork,reuseaddr EXEC:"bash /tmp/blobd.sh"
-    systemd-run -q --unit=limds socat TCP-LISTEN:8091,bind=127.0.0.1,fork,reuseaddr EXEC:"bash /tmp/imds.sh"; sleep 1' > /dev/null
-podman exec -e UNION_PATCH=dry-run -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge -e UNION_TEST_ALLOW_HTTP=1 -e UNION_TEST_IMDS_URL=http://127.0.0.1:8091/token $name bash /ops/bundle.sh > $tmp/edge3.txt 2>&1 && rc=0 || rc=$?
-if (( rc )); then tail -8 $tmp/edge3.txt >&2; fi
-check "a replacement certificate read from storage is installed and nginx restarted" "[[ $rc == 0 ]] && grep -q 'changed: /etc/union/tls/origin.crt' $tmp/edge3.txt && grep -q 'nginx restarted' $tmp/edge3.txt"
-check "the storage token never reaches an output" "! grep -q tok-secret-123 $tmp/edge3.txt"
-check "the edge still answers after the replacement" "[[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
-# A blob that has not been uploaded yet (404) is not an error: converge succeeds and the installed certificate stays.
-sh 'mv /tmp/blob/edge /tmp/blob/edge.away' > /dev/null
-podman exec -e UNION_PATCH=dry-run -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge -e UNION_TEST_ALLOW_HTTP=1 -e UNION_TEST_IMDS_URL=http://127.0.0.1:8091/token $name bash /ops/bundle.sh > $tmp/edge4.txt 2>&1 && rc=0 || rc=$?
-if (( rc )); then tail -8 $tmp/edge4.txt >&2; fi
-check "an absent certificate blob (404) is not an error and changes nothing" "[[ $rc == 0 ]] && ! grep -q 'origin.crt' $tmp/edge4.txt && ! grep -q 'could not read' $tmp/edge4.txt"
-check "the edge still answers with the installed certificate" "[[ \"\$(curl_edge union.example.com client -o /dev/null -w %{http_code})\" == 200 ]]"
-sh 'mv /tmp/blob/edge.away /tmp/blob/edge' > /dev/null
-sh "systemctl stop lblobd limds" > /dev/null
-check "a plain http storage URL is refused" "! podman exec -e UNION_EDGE_BLOB_URL=http://127.0.0.1:8090/edge $name bash /ops/bundle.sh > $tmp/e.txt 2>&1 && grep -q 'https' $tmp/e.txt"
-
+# The tunnel: one wildcard rule to the edge's socket. It stays stopped until the owner has put its credentials there.
+tenant=00000000-0000-0000-0000-000000000000
+tid=00000000-0000-0000-0000-0000000000cc
+sh 'printf "# test settings\nUNION_EDGE_LABEL_DOMAIN=example.com\nUNION_TUNNEL_ID='$tid'\n" > /etc/union/host.env'
+converge > $tmp/tun1.txt 2>&1 && rc=0 || rc=$?
+check "a tunnel id in the settings file configures the tunnel, which stays stopped without credentials" "[[ $rc == 0 ]] && grep -q 'changed: /etc/union/tunnel/config.yml' $tmp/tun1.txt && ! sh 'systemctl is-active --quiet union-cloudflared'"
+cf() { sh "cloudflared --config /etc/union/tunnel/config.yml tunnel ingress $*" 2>&1 }
+check "cloudflared accepts the configuration" "cf validate | grep -q OK"
+check "every host under the domain goes to the edge's socket" "cf rule https://anything.example.com | grep -q 'unix:/run/union-edge/edge.sock'"
+check "any other host is a 404" "cf rule https://anything.example.net | grep -q 'http_status:404'"
+sh 'echo "{}" > /etc/union/tunnel/credentials.json'
+converge > $tmp/tun2.txt 2>&1 || true
+check "with credentials converge starts the tunnel, and only its user can read them" "grep -q 'changed: union-cloudflared started' $tmp/tun2.txt && [[ \"\$(sh 'stat -c %U:%G:%a /etc/union/tunnel/credentials.json')\" == root:union-tunnel:640 ]] && ! sh 'runuser -u s1app -- cat /etc/union/tunnel/credentials.json'"
+sh 'systemctl stop union-cloudflared; rm /etc/union/tunnel/credentials.json' > /dev/null
+check "the host's identity key is closed to app users" "! sh 'runuser -u s1app -- cat /etc/union/identity.pem'"
 
 # ---- The deploy path: a fake namespace through the real services ---------------------------------------------------------------
-# Converge installs the real parser, helper and healthd from /ops/bin (pinned by sha256). Only three things are stood in for, by
-# e2estub: Entra's signing keys and the storage service (HTTPS, a throwaway certificate handed to the services through SSL_CERT_FILE
-# in a test-only drop-in) and the instance identity (loopback). Sub-id ranges are small and inside this container's user namespace.
-tenant=00000000-0000-0000-0000-000000000000
-audid=00000000-0000-0000-0000-0000000000aa
-sh 'mkdir -p /var/lib/e2e; systemd-run -q --unit=e2estub /ops/bin/e2estub -blobdir /ops/blobs -out /var/lib/e2e -tenant '$tenant' -aud-uri api://unicorn -oid-a '$oidA' -oid-b '$oidB > /dev/null
+# e2estub (a unit of the test image) stands in for Entra and the storage service, over HTTPS with a throwaway certificate the services
+# trust through SSL_CERT_FILE in a test-only drop-in. It accepts only assertions signed by the host's own certificate. Sub-id ranges are
+# small and inside this container's user namespace.
 for i in {1..30}; do if sh 'test -e /var/lib/e2e/tok/ready'; then break; fi; sleep 1; done
-sh 'cp /ops/e2e-api.sh /tmp/e2e-api.sh; chmod 755 /tmp/e2e-api.sh'
-depenv=(-e UNION_DEPLOY_TENANT=$tenant -e UNION_DEPLOY_AUDIENCE_URI=api://unicorn -e UNION_DEPLOY_AUDIENCE_ID=$audid
-        -e UNION_IMAGES_URL=https://127.0.0.1:8481/images -e UNION_BACKUPS_URL=https://127.0.0.1:8481/backups -e UNION_LOGIN_URL=https://127.0.0.1:8481 -e UNION_IDENTITY_ENDPOINT=http://127.0.0.1:8482/imds
-        -e UNION_DEPLOY_BIN_DIR=/ops/bin -e UNION_DEPLOY_SHA256_API=$binsha[union-deploy-api] -e UNION_DEPLOY_SHA256_HELPER=$binsha[union-deploy-helper]
-        -e UNION_DEPLOY_SHA256_HEALTHD=$binsha[union-healthd] -e UNION_PATCH=dry-run)
-bundle_dep() { podman exec $depenv $name bash /ops/bundle.sh "$@" }
-check "a binary that does not match its pinned sha256 is refused" "! podman exec $depenv -e UNION_DEPLOY_SHA256_API=$(printf %064d 0) $name bash /ops/bundle.sh > $tmp/d0.txt 2>&1 && grep -q 'does not match its pinned' $tmp/d0.txt"
-check "a plain http images URL is refused" "! podman exec $depenv -e UNION_IMAGES_URL=http://x.example.net/i $name bash /ops/bundle.sh > $tmp/d1.txt 2>&1 && grep -q 'https' $tmp/d1.txt"
-bundle_dep > $tmp/dep1.txt 2>&1 && rc=0 || rc=$?
+print -r -- "UNION_DEPLOY_TENANT=$tenant
+UNION_DEPLOY_AUDIENCE_URI=api://unicorn
+UNION_DEPLOY_AUDIENCE_ID=00000000-0000-0000-0000-0000000000aa
+UNION_IDENTITY_CLIENT_ID=00000000-0000-0000-0000-000000000000
+UNION_IMAGES_URL=https://127.0.0.1:8481/images
+UNION_BACKUPS_URL=https://127.0.0.1:8481/backups
+UNION_LOGIN_URL=https://127.0.0.1:8481" | podman exec -i $name tee -a /etc/union/host.env > /dev/null
+check "a plain http images URL is refused" "! converge_with UNION_IMAGES_URL=http://x.example.net/i > $tmp/d1.txt 2>&1 && grep -q 'https' $tmp/d1.txt"
+check "the deploy service without the host's identity is refused" "! converge_with UNION_IDENTITY_CLIENT_ID= > $tmp/d2.txt 2>&1 && grep -q UNION_IDENTITY_CLIENT_ID $tmp/d2.txt"
+converge > $tmp/dep1.txt 2>&1 && rc=0 || rc=$?
 if (( rc )); then tail -15 $tmp/dep1.txt >&2; fi
 check "converge with the deploy service installs and starts it" "[[ $rc == 0 ]] && grep -q 'union-deploy-api started' $tmp/dep1.txt && grep -q 'union-deploy-helper started' $tmp/dep1.txt && ! grep -q FAIL $tmp/dep1.txt"
-sh 'for u in union-deploy-helper union-deploy-api union-backup; do mkdir -p /etc/systemd/system/$u.service.d; printf "[Service]\nEnvironment=SSL_CERT_FILE=/var/lib/e2e/stub.pem\n" > /etc/systemd/system/$u.service.d/test.conf; done
-    printf "ExecStart=\nExecStart=/opt/union/bin/union-deploy-helper -storage-driver vfs -subid-base 40000 -subid-size 2000 -probe-timeout 20s\n" >> /etc/systemd/system/union-deploy-helper.service.d/test.conf
-    systemctl daemon-reload; systemctl restart union-deploy-helper union-deploy-api; sleep 2' > /dev/null
+sleep 2
 check "the deploy parser does not run as root and the helper does" "[[ \"\$(sh 'ps -o user:32= -C union-deploy-api')\" == union-deploy ]] && [[ \"\$(sh 'ps -o user:32= -C union-deploy-helper')\" == root ]]"
 check "systemd-analyze rates the parser's sandbox under 3.0" "sh 'systemd-analyze security union-deploy-api.service --no-pager | tail -1' | tee $tmp/sec.txt | grep -qE 'exposure level for [^:]*: ([0-2]\\.[0-9]) '"
 print -- "$(<$tmp/sec.txt)"
 check "the helper socket is closed to ordinary users" "! sh 'runuser -u s1app -- socat -T2 - UNIX-CONNECT:/run/union/helper.sock < /dev/null'"
 check "the parser's user can connect and a malformed request is answered as a failure" "sh 'echo garbage | runuser -u union-deploy -- socat -T3 - UNIX-CONNECT:/run/union/helper.sock' | grep -q '\"failed\":true'"
 check "root can open the socket but is never served (the kernel's peer uid is checked)" "[[ -z \"\$(sh 'echo {} | socat -T3 - UNIX-CONNECT:/run/union/helper.sock')\" ]]"
-check "no health status yet: /healthz is a bare 503 through the edge" "[[ \"\$(sh 'rm -f /run/union/health; curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 503 ]]"
+check "no health status yet: /healthz is a bare 503 through the edge" "[[ \"\$(sh 'rm -f /run/union/health; curl -s -o /dev/null -w %{http_code} --unix-socket /run/union-edge/edge.sock http://union.example.com/healthz')\" == 503 ]]"
 sh 'systemctl start union-healthd.service' > /dev/null || true
-check "after healthd runs, /healthz is 200 through the edge" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 200 ]]"
-check "a stale health status reads as unhealthy" "[[ \"\$(sh 'touch -d \"20 minutes ago\" /run/union/health; curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 503 ]]"
+check "after healthd runs, /healthz is 200 through the edge" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --unix-socket /run/union-edge/edge.sock http://union.example.com/healthz')\" == 200 ]]"
+check "a stale health status reads as unhealthy" "[[ \"\$(sh 'touch -d \"20 minutes ago\" /run/union/health; curl -s -o /dev/null -w %{http_code} --unix-socket /run/union-edge/edge.sock http://union.example.com/healthz')\" == 503 ]]"
 sh 'systemctl start union-healthd.service' > /dev/null || true
-check "the deploy API is not reachable without the client certificate" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 https://union.example.com/v1/deployments'"
-check "only /healthz and /v1/ are proxied; any other path on the deploy host is closed" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/other'"
-check "an oversized body is refused at the edge" "[[ \"\$(sh 'head -c 100000 /dev/zero | curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key --data-binary @- https://union.example.com/v1/deployments')\" == 413 ]]"
-check "converge with the deploy service again changes nothing" "bundle_dep > $tmp/dep2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/dep2.txt"
-api()  { sh "/tmp/e2e-api.sh ${(j: :)${(@qq)@}}" }
+check "the parser answers on loopback (control)" "sh 'curl -sS --max-time 8 http://127.0.0.1:8480/healthz'"
+check "an app user reaches the deploy API neither through the edge nor directly" "! sh 'runuser -u s1app -- curl -sS --max-time 5 --unix-socket /run/union-edge/edge.sock http://union.example.com/v1/deployments' && ! sh 'runuser -u s1app -- curl -sS --max-time 5 http://127.0.0.1:8480/healthz'"
+check "only /healthz and /v1/ are proxied; any other path on the deploy host is closed" "! sh 'curl -sS --max-time 8 --unix-socket /run/union-edge/edge.sock http://union.example.com/other'"
+check "an oversized body is refused at the edge" "[[ \"\$(sh 'head -c 100000 /dev/zero | curl -s -o /dev/null -w %{http_code} --unix-socket /run/union-edge/edge.sock --data-binary @- http://union.example.com/v1/deployments')\" == 413 ]]"
+check "converge with the deploy service again changes nothing" "converge > $tmp/dep2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/dep2.txt"
+api()  { sh "/ops/e2e-api.sh ${(j: :)${(@qq)@}}" }
 body() { # body <version> [env json]
   local v=$1 env=${2:-'{}'}
   print -r -- "{\"blob\":\"$oidA/app-$v-${sha[$v]}.tar.gz\",\"sha256\":\"${sha[$v]}\",\"env\":$env}"
@@ -286,7 +240,7 @@ bodyB() { local env=${2:-'{}'}; print -r -- "{\"blob\":\"$oidB/app-$1-${sha[$1]}
 for t in none forged_audience forged_issuer forged_role forged_expired forged_user forged_none forged_hs256 forged_key forged_kid; do
   check "forged token '$t' is refused with an empty 401" "[[ \"\$(api call $t POST /v1/deployments '$(body v1)')\" == '401 ' ]]"
 done
-check "a garbage bearer value is refused" "[[ \"\$(sh \"curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key -H 'Authorization: Bearer x.y.z' -d '{}' https://union.example.com/v1/deployments\")\" == 401 ]]"
+check "a garbage bearer value is refused" "[[ \"\$(sh \"curl -s -o /dev/null -w %{http_code} --unix-socket /run/union-edge/edge.sock -H 'Authorization: Bearer x.y.z' -d '{}' http://union.example.com/v1/deployments\")\" == 401 ]]"
 check "the forgeries created no user, no unit and no edge block" "! sh 'getent passwd e2eapp; test -e /etc/union/edge.d/e2eapp.conf'"
 check "a blob under another namespace's prefix is a 400" "[[ \"\$(api call a POST /v1/deployments '$(bodyB v1)')\" == '400 ' ]]"
 check "a body with a bad sha256 is a 400" "[[ \"\$(api call a POST /v1/deployments '{\"blob\":\"$oidA/app-v1-${sha[v1]}.tar.gz\",\"sha256\":\"zz\"}')\" == '400 ' ]]"
@@ -320,8 +274,7 @@ check "a restore of another label's backup name is refused" "! sh 'SSL_CERT_FILE
 check "the token without idtyp is accepted (idtyp is an optional claim)" "[[ \"\$(api call no_idtyp GET /v1/status)\" == 200\ * ]]"
 check "the environment file is root:e2eapp 0640" "[[ \"\$(sh 'stat -c %U:%G:%a /etc/union/apps/e2eapp.env')\" == root:e2eapp:640 ]]"
 check "the container is read-only, capability-free and memory-limited" "[[ \"\$(asuser e2eapp podman inspect --format '{{.HostConfig.ReadonlyRootfs}} {{.EffectiveCaps}} {{.HostConfig.Memory}} {{.HostConfig.SecurityOpt}}' union-e2eapp)\" == 'true [] 67108864 [no-new-privileges]' ]]"
-check "the edge serves the app to the per-zone client certificate, with the host and scheme set by the edge" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == 'v1 host=e2eapp.example.com proto=https' ]]"
-check "the app's own host is closed without the client certificate" "! sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 https://e2eapp.example.com/version'"
+check "the edge serves the app, with the host and scheme set by the edge" "[[ \"\$(sh 'curl -sS --max-time 8 --unix-socket /run/union-edge/edge.sock http://e2eapp.example.com/version')\" == 'v1 host=e2eapp.example.com proto=https' ]]"
 check "the edge user can connect to the app socket (S3)" "sh 'runuser -u union-edge -- curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version | grep -q ^v1'"
 check "another namespace's user cannot connect to the app socket (S3)" "! sh 'runuser -u s1app -- curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version | grep -q ^v1'"
 check "another namespace's user cannot read the app's data directory" "! sh 'runuser -u s1app -- ls /srv/apps/e2eapp'"
@@ -342,7 +295,7 @@ id2=${r#* }
 check "second deployment is healthy and serves the new version" "[[ '$r' == healthy* ]] && [[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
 check "the second migration ran" "sh 'test -e /srv/apps/e2eapp/migrated-v2'"
 check "the new environment replaced the old" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-2 ]]"
-check "the edge now serves the new version" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == v2* ]]"
+check "the edge now serves the new version" "[[ \"\$(sh 'curl -sS --max-time 8 --unix-socket /run/union-edge/edge.sock http://e2eapp.example.com/version')\" == v2* ]]"
 
 # A failed health check restores the previous version (v2), with its own environment.
 r=$(api deploy a "$(body v1 '{"APP_FAIL_HEALTH":"1","APP_TENANT":"t-3"}')") || true
@@ -350,7 +303,7 @@ print -- "failing deploy: $r"
 check "a failed health check ends rolled-back" "[[ '$r' == rolled-back* ]]"
 check "the previous version is serving again" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
 check "the previous environment is back" "[[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-2 ]]"
-check "the edge still serves the previous version" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == v2* ]]"
+check "the edge still serves the previous version" "[[ \"\$(sh 'curl -sS --max-time 8 --unix-socket /run/union-edge/edge.sock http://e2eapp.example.com/version')\" == v2* ]]"
 
 # A failed migration never starts the new image.
 r=$(api deploy a "$(body v1 '{"APP_FAIL_MIGRATE":"1"}')") || true
@@ -379,7 +332,7 @@ check "it is not enabled at boot" "! sh 'test -e /etc/systemd/user/default.targe
 check "it has no edge block" "! sh 'test -e /etc/union/edge.d/e2efail.conf'"
 check "the edge configuration still validates" "sh 'nginx -t'"
 
-# A rebuilt OS disk: the data disk (state, uids, /srv/apps, Postgres) stays; the user, its home and image store, the unit, the
+# Everything but the state is lost: the state, uids, /srv/apps and Postgres stay; the user, its home and image store, the unit, the
 # environment files, the tmpfiles entry, the edge block and the sub-ids are gone. The helper brings the namespace back at start.
 sh 'systemctl stop union-deploy-helper; loginctl disable-linger e2eapp; loginctl terminate-user e2eapp || true; sleep 1
     userdel -r -f e2eapp || true; getent group e2eapp > /dev/null && groupdel e2eapp || true
@@ -395,7 +348,7 @@ done
 check "reconcile finished without errors" "sh 'journalctl -u union-deploy-helper --since @\$(cat /tmp/rebuilt) --no-pager | grep \"reconcile finished\" | grep -vq errors'"
 check "the user came back with its old uid and sub-ids" "[[ \"\$(sh 'id -u e2eapp')\" == 20000 ]] && sh 'grep -q ^e2eapp:40000:2000 /etc/subuid && grep -q ^e2eapp:40000:2000 /etc/subgid'"
 check "the app runs again with the last-good version and environment" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v1* ]] && [[ \"\$(sh 'cat /etc/union/apps/e2eapp.env')\" == APP_TENANT=t-1 ]]"
-check "the edge serves it again" "[[ \"\$(sh 'curl -sS --max-time 8 --cacert /tmp/pki/oca.pem --resolve e2eapp.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://e2eapp.example.com/version')\" == v1* ]]"
+check "the edge serves it again" "[[ \"\$(sh 'curl -sS --max-time 8 --unix-socket /run/union-edge/edge.sock http://e2eapp.example.com/version')\" == v1* ]]"
 check "the data directory kept its content and its owner" "[[ \"\$(sh 'stat -c %u /srv/apps/e2eapp/migrated-v1')\" == 20000 ]]"
 check "the app role in Postgres is still the app's own" "sh \"runuser -u postgres -- psql -Atc \\\"select pg_get_userbyid(datdba) from pg_database where datname='e2eapp'\\\" | grep -qx e2eapp\""
 check "the socket directory is root-managed again (tmpfiles entry back)" "[[ \"\$(sh 'stat -c %U:%G:%a /run/apps/e2eapp; cat /etc/tmpfiles.d/union-e2eapp.conf | tail -1')\" == *'e2eapp:union-edge:2750'* ]]"
@@ -451,28 +404,24 @@ check "the CPU cap went with the class, in the kernel too" "[[ \"\$(sh 'cat /sys
 check "so did the batch set membership" "! sh 'nft list set inet union batch_uids | grep -qw 20000' && ! sh 'test -e /etc/union/nft.d/20000.nft'"
 sh 'systemctl stop lsink' > /dev/null || true
 
-# This host's disk has no quotas (the limits themselves need a real ext4 mount, which a rootless container cannot make).
-r=$(api deploy a "$(body s1)") || true
-print -- "scratch deploy without quotas: $r"
-check "an app asking for scratch space is refused where it cannot be limited" "[[ '$r' == failed* ]]"
+# A label this platform does not know is refused before anything changes.
+r=$(api deploy a "$(body u1)") || true
+print -- "unknown label: $r"
+check "an image with an unknown union.* label is refused" "[[ '$r' == failed* ]]"
 check "and the running version is untouched" "[[ \"\$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version')\" == v2* ]]"
 
 # ---- The federation signer: added to a host that already runs the deploy service (docs/WORKERS.md) -------------------------------
 # The upgrade of a live host, and then what it promises: the key is the signer's alone, an app that asks gets a token it can read from
 # inside its rootless container and nobody else can, and an app that stops asking loses it at once.
 issuer=https://keys.example.net/union
-sigenv=(-e UNION_SIGNER_ISSUER=$issuer -e UNION_DEPLOY_SHA256_SIGNER=$binsha[union-signer])
-check "a signer issuer that is not https is refused" "! podman exec $depenv $sigenv -e UNION_SIGNER_ISSUER=http://keys.example.net/union $name bash /ops/bundle.sh > $tmp/g0.txt 2>&1 && grep -q UNION_SIGNER_ISSUER $tmp/g0.txt"
-check "a signer issuer with a trailing slash is refused" "! podman exec $depenv $sigenv -e UNION_SIGNER_ISSUER=$issuer/ $name bash /ops/bundle.sh > $tmp/g1.txt 2>&1 && grep -q UNION_SIGNER_ISSUER $tmp/g1.txt"
-check "a signer without its pinned sha256 is refused" "! podman exec $depenv -e UNION_SIGNER_ISSUER=$issuer $name bash /ops/bundle.sh > $tmp/g2.txt 2>&1 && grep -q 'union-signer' $tmp/g2.txt"
-check "a signer binary that does not match its pinned sha256 is refused" "! podman exec $depenv $sigenv -e UNION_DEPLOY_SHA256_SIGNER=$(printf %064d 0) $name bash /ops/bundle.sh > $tmp/g3.txt 2>&1 && grep -q 'does not match its pinned' $tmp/g3.txt"
-check "an issuer without the deploy service is refused" "! podman exec $sigenv $name bash /ops/bundle.sh > $tmp/g4.txt 2>&1 && grep -q 'needs the deploy service' $tmp/g4.txt"
-depenv+=($sigenv)  # every converge from here on includes the signer
-bundle_dep > $tmp/sig1.txt 2>&1 && rc=0 || rc=$?
+check "a signer issuer that is not https is refused" "! converge_with UNION_SIGNER_ISSUER=http://keys.example.net/union > $tmp/g0.txt 2>&1 && grep -q UNION_SIGNER_ISSUER $tmp/g0.txt"
+check "a signer issuer with a trailing slash is refused" "! converge_with UNION_SIGNER_ISSUER=$issuer/ > $tmp/g1.txt 2>&1 && grep -q UNION_SIGNER_ISSUER $tmp/g1.txt"
+sh "echo UNION_SIGNER_ISSUER=$issuer >> /etc/union/host.env"
+converge > $tmp/sig1.txt 2>&1 && rc=0 || rc=$?
 if (( rc )); then tail -15 $tmp/sig1.txt >&2; fi
 print -- "---- converge, adding the signer"; grep -E "^(changed|converge|FAIL)" $tmp/sig1.txt | cut -c1-160
-check "converge adds the signer: the binary, a key made on the host, and the unit, and verify passes" "[[ $rc == 0 ]] && grep -q 'changed: /opt/union/bin/union-signer' $tmp/sig1.txt && grep -q 'changed: signing key created' $tmp/sig1.txt && grep -q 'changed: union-signer started' $tmp/sig1.txt && ! grep -q '^FAIL' $tmp/sig1.txt"
-check "converge with the signer again changes nothing" "bundle_dep > $tmp/sig2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/sig2.txt"
+check "converge adds the signer: its user, a key made on the host, and the unit, and verify passes" "[[ $rc == 0 ]] && grep -q 'changed: user union-fed' $tmp/sig1.txt && grep -q 'changed: signing key created' $tmp/sig1.txt && grep -q 'changed: union-signer started' $tmp/sig1.txt && ! grep -q '^FAIL' $tmp/sig1.txt"
+check "converge with the signer again changes nothing" "converge > $tmp/sig2.txt 2>&1 && grep -q 'converge: 0 change' $tmp/sig2.txt"
 check "the signer runs as its own user, not root" "[[ \"\$(sh 'ps -o user:32= -C union-signer')\" == union-fed ]]"
 check "systemd-analyze rates the signer's sandbox under 1.5" "sh 'systemd-analyze security union-signer.service --no-pager | tail -1' | tee $tmp/sigsec.txt | grep -qE 'exposure level for [^:]*: (0\\.[0-9]|1\\.[0-4]) '"
 print -- "$(<$tmp/sigsec.txt)"
@@ -527,95 +476,46 @@ check "healthd reports the failure burst the forged tokens caused" "sh 'journalc
 sh 'mkdir -p /run/systemd/system/union-healthd.service.d && printf "[Service]\nExecStart=\nExecStart=/opt/union/bin/union-healthd -store-cap-mib=1\n" > /run/systemd/system/union-healthd.service.d/cap.conf && systemctl daemon-reload && systemctl start union-healthd.service' > /dev/null || true
 check "healthd, in its sandbox, measures a namespace's image store" "sh 'journalctl -u union-healthd --no-pager | grep -q \"image store e2eapp.*of the cap\"'"
 sh 'rm -r /run/systemd/system/union-healthd.service.d && systemctl daemon-reload' > /dev/null || true
-check "a failure burst is a signal, not an outage: /healthz stays 200" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --cacert /tmp/pki/oca.pem --resolve union.example.com:443:127.0.0.1 --cert /tmp/pki/client.pem --key /tmp/pki/client.key https://union.example.com/healthz')\" == 200 ]]"
+check "a failure burst is a signal, not an outage: /healthz stays 200" "[[ \"\$(sh 'curl -s -o /dev/null -w %{http_code} --unix-socket /run/union-edge/edge.sock http://union.example.com/healthz')\" == 200 ]]"
 check "no token and no storage credential in the harness log" "! sh 'for f in /var/lib/e2e/tok/a /var/lib/e2e/tok/b /var/lib/e2e/tok/forged_*; do grep -qF \"\$(cat \$f)\" /tmp/e2ed.log && exit 0; done; grep -q stub-storage-token /tmp/e2ed.log'"
 check "the harness log recorded the auth refusals by reason" "sh 'grep -q \"event=auth-refused\" /tmp/e2ed.log'"
-sh 'systemctl stop e2estub' > /dev/null || true
 
-bundle_dep > $tmp/run4.txt 2>&1 && rc=0 || rc=$?
+converge > $tmp/run4.txt 2>&1 && rc=0 || rc=$?
 check "a second run after all this still changes nothing" "[[ $rc == 0 ]] && grep -q \"converge: 0 change\" $tmp/run4.txt"
 if (( rc )) || ! grep -q "converge: 0 change" $tmp/run4.txt; then grep -E "changed|FAIL|converge" $tmp/run4.txt >&2; fi
 
-# ---- The data disk --------------------------------------------------------------------------------------------------------------
-# A rootless container cannot mount ext4: a plain file is formatted and inspected with the real tools, a tmpfs stands in for the
-# filesystem, and the bind mounts, fstab entries and unit guards are real. Not proven here: a real block device and a reboot.
-disk=/var/tmp/data.img
-manager=user@$(sh 'id -u e2eapp').service  # the app's user manager
-dd_env=(-e UNION_DATA_DEVICE=$disk -e UNION_TEST_DATA_TMPFS=1)
-dd_run() { podman exec $depenv $dd_env "$@" $name bash /ops/bundle.sh }
-paths='/var/lib/postgresql /var/lib/union /srv/apps /srv/scratch /etc/union/tls'
-mounted_all="for p in $paths; do mountpoint -q \$p || exit 1; done"
-none_mounted="for p in $paths; do mountpoint -q \$p && exit 1; done; true"
-row() { sh 'runuser -u e2eapp -- psql -At -h /var/run/postgresql -d e2eapp -c "select string_agg(x::text, \$\$,\$\$ order by x) from keepme"' }
-served() { sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version' }
 
-sh "truncate -s 64M $disk && mkfs.ext4 -q -L other $disk" > /dev/null
-before=$(sh "sha256sum $disk")
-check "a disk with someone else's filesystem is refused, even with init" "! dd_run -e UNION_DATA_INIT=1 > $tmp/dd0.txt 2>&1 && grep -q 'refusing to touch' $tmp/dd0.txt"
-check "the refused disk is byte for byte unchanged" "[[ \"\$(sh 'sha256sum $disk')\" == '$before' ]] && sh '$none_mounted'"
-
-sh "rm $disk && truncate -s 64M $disk" > /dev/null
-check "a blank disk without init is left alone and verify says so" "! dd_run > $tmp/dd1.txt 2>&1 && grep -q 'blank and unused' $tmp/dd1.txt && grep -q 'FAIL: /var/lib/postgresql is on the data disk' $tmp/dd1.txt && ! sh 'blkid -p $disk' && sh '$none_mounted'"
-check "the host keeps running meanwhile" "sh 'systemctl is-active --quiet postgresql union-deploy-helper'"
-
-version_before=$(served) row_before=$(row)
-key_before=$(sh 'sha256sum < /etc/union/tls/origin.key')
-dd_run -e UNION_DATA_INIT=1 > $tmp/dd2.txt 2>&1 && rc=0 || rc=$?
-if (( rc )); then tail -20 $tmp/dd2.txt >&2; fi
-check "init formats the blank disk, moves the data and passes verify" "[[ $rc == 0 ]] && grep -q 'formatted the blank data disk' $tmp/dd2.txt && ! grep -q FAIL $tmp/dd2.txt && sh '$mounted_all'"
-check "the database content is there" "[[ -n '$row_before' && \"\$(row)\" == '$row_before' ]]"
-features="dumpe2fs -h $disk 2>/dev/null | grep '^Filesystem features:' | grep -qw project"
-check "the new filesystem can limit a directory" "sh \"$features\""
-sleep 5
-check "the app serves the same version again" "[[ -n '$version_before' && \"\$(served)\" == '$version_before' ]]"
-check "ownership and the origin key survived" "[[ \"\$(sh 'stat -c %u /srv/apps/e2eapp/migrated-v1')\" == 20000 && \"\$(sh 'sha256sum < /etc/union/tls/origin.key')\" == '$key_before' ]]"
-check "the originals are still on the OS disk, beneath the mounts" "sh 'mkdir -p /mnt/under && mount --bind / /mnt/under && test -s /mnt/under/etc/union/tls/origin.key && test -e /mnt/under/srv/apps/e2eapp/migrated-v1; rc=\$?; umount /mnt/under; exit \$rc'"
-check "a second run changes nothing, with or without init" "dd_run > $tmp/dd3.txt 2>&1 && grep -q 'converge: 0 change' $tmp/dd3.txt && dd_run -e UNION_DATA_INIT=1 > $tmp/dd4.txt 2>&1 && grep -q 'converge: 0 change' $tmp/dd4.txt"
-
-# Dropped mounts come back with the services that need them. With no way to mount, nothing that writes may start. A rerun then adopts
-# the disk without copying over it.
-sh 'runuser -u e2eapp -- psql -q -h /var/run/postgresql -d e2eapp -c "insert into keepme values (43)"' > /dev/null
-row_after=$(row)
-# The sleep lets systemd notice the unmounts: it reads the mount table asynchronously.
-unmount_all="systemctl stop union-healthd.timer union-backup.timer union-deploy-api union-deploy-helper union-signer $manager 'postgresql@*' postgresql nginx
-    for p in $paths; do umount \$p || exit 1; done; sleep 3"
-start_all="systemctl start postgresql union-deploy-helper union-signer nginx $manager; sleep 5"
-sh "$unmount_all" > /dev/null
-sh "$start_all" > /dev/null 2>&1 || true
-check "dropped mounts come back when the services start" "sh '$mounted_all' && sh 'runuser -u postgres -- pg_isready -q' && sh 'systemctl is-active --quiet nginx union-deploy-helper'"
-
-sh "$unmount_all
-    sed -i '/^# union-data begin\$/,/^# union-data end\$/d' /etc/fstab; systemctl daemon-reload" > /dev/null
-sh "$start_all" > /dev/null 2>&1 || true
-check "without the mounts Postgres does not start" "! sh 'runuser -u postgres -- pg_isready -q'"
-check "without the mounts the helper does not start" "! sh 'systemctl is-active --quiet union-deploy-helper'"
-check "without the mounts nginx does not start" "! sh 'systemctl is-active --quiet nginx'"
-check "without the mounts the app unit does not start" "! asuser e2eapp systemctl --user is-active union-e2eapp.service"
-check "verify fails without the mounts" "! dd_run verify > $tmp/dd5.txt 2>&1"
-sh "systemctl stop $manager" > /dev/null
-dd_run > $tmp/dd6.txt 2>&1 && rc=0 || rc=$?
-if (( rc )); then tail -20 $tmp/dd6.txt >&2; fi
-check "a rerun without init adopts the disk and copies nothing" "[[ $rc == 0 ]] && ! grep -q 'copied ' $tmp/dd6.txt && sh '$mounted_all'"
-check "what was written after the move is still there" "[[ '$row_after' == *43* && \"\$(row)\" == '$row_after' ]]"
-check "the edge runs again" "sh 'systemctl is-active --quiet nginx'"
-# A disk set up by an earlier release: no scratch directory and no quota features. This is the upgrade of a live host.
-# The fstab entry and the unit guard go too, or systemd makes the directory again.
-sh "systemctl stop union-healthd.timer union-backup.timer union-deploy-api union-deploy-helper union-signer $manager 'postgresql@*' postgresql nginx
-    umount /srv/scratch && sed -i '\\| /srv/scratch |d' /etc/fstab
-    sed -i 's| /srv/scratch||; /=\\/srv\\/scratch\$/d' /etc/systemd/system/union-deploy-helper.service.d/union-data.conf
-    systemctl daemon-reload; rmdir /var/lib/union-data/scratch && tune2fs -Q ^prjquota -O ^project $disk > /dev/null
-    systemctl start postgresql union-deploy-helper union-deploy-api union-signer nginx $manager union-healthd.timer union-backup.timer; sleep 5" > /dev/null
-check "the old-style disk is what the upgrade starts from" "! sh \"$features\" && ! sh 'test -d /var/lib/union-data/scratch'"
-dd_run > $tmp/q1.txt 2>&1 && rc=0 || rc=$?
-if (( rc )); then tail -20 $tmp/q1.txt >&2; fi
-check "converge adds the scratch directory and says quotas are off, without turning them on unasked" "[[ $rc == 0 ]] && grep -q 'disk quotas are off' $tmp/q1.txt && grep -q 'changed: /srv/scratch is on the data disk' $tmp/q1.txt && ! sh \"$features\" && sh '$mounted_all'"
-dd_run -e UNION_DATA_QUOTA=1 > $tmp/q2.txt 2>&1 && rc=0 || rc=$?
-if (( rc )); then tail -20 $tmp/q2.txt >&2; fi
-check "asked once, it turns quotas on and passes verify" "[[ $rc == 0 ]] && grep -q 'disk quotas turned on' $tmp/q2.txt && ! grep -q FAIL $tmp/q2.txt && sh \"$features\" && sh '$mounted_all'"
-sleep 5
-check "the database, the app and the edge are back" "[[ \"\$(row)\" == '$row_after' && -n \"\$(served)\" ]] && sh 'systemctl is-active --quiet nginx union-deploy-helper union-deploy-api union-healthd.timer'"
-check "asking again changes nothing" "dd_run -e UNION_DATA_QUOTA=1 > $tmp/q3.txt 2>&1 && grep -q 'converge: 0 change' $tmp/q3.txt"
-check "a host that expects its disk refuses to run without one" "! dd_run -e UNION_DATA_DEVICE=none > $tmp/dd7.txt 2>&1 && grep -q 'expects a data disk' $tmp/dd7.txt"
+# ---- A new image --------------------------------------------------------------------------------------------------------------
+# The container is replaced and the volumes stay. The app's user, units and firewall set are gone with the old container, and come back
+# from the state.
+data() {
+  sh 'runuser -u e2eapp -- psql -At -h /var/run/postgresql -d e2eapp -c "select x from keepme"
+      curl -s --unix-socket /run/union-edge/edge.sock http://e2eapp.example.com/version; echo
+      cat /etc/union/apps/e2eapp.env; id -u e2eapp; cat /var/lib/union/state/labels/e2eapp; echo
+      stat -c "%n %u:%g" /srv/apps/e2eapp/migrated-v1 /home/e2eapp /var/lib/postgresql/*/main /var/lib/union/signer/current.pem
+      sha256sum /etc/union/identity.pem /var/lib/union/signer/current.pem'
+}
+settle() { for i in {1..60}; do if [[ "$(sh 'curl -s --unix-socket /run/apps/e2eapp/app.sock http://x/version' 2> /dev/null)" == v* ]]; then return; fi; sleep 2; done }
+release() { sh 'cat /etc/union-release' }
+data > $tmp/before.txt
+cut -c1-110 $tmp/before.txt
+check "there is something to lose: a row, a running app, its user" "[[ \"\$(head -1 $tmp/before.txt)\" == 42 ]] && grep -q '^v2 host=e2eapp.example.com' $tmp/before.txt && grep -qx 20000 $tmp/before.txt"
+swap r2 > $tmp/swap2.txt 2>&1 && rc=0 || rc=$?
+if (( rc )); then tail -25 $tmp/swap2.txt >&2; fi
+check "a new image replaces the old one" "[[ $rc == 0 && \"\$(release)\" == r2 ]]"
+settle
+check "the database, the app, its environment, every owner and every key are the same" "data > $tmp/after.txt; cmp $tmp/before.txt $tmp/after.txt"
+diff $tmp/before.txt $tmp/after.txt | cut -c1-110 || true
+swap broken > $tmp/swap3.txt 2>&1 && rc=0 || rc=$?
+check "an image that does not converge is refused and the previous one put back" "[[ $rc == 1 && \"\$(release)\" == r2 ]] && grep -q 'rolled back' $tmp/swap3.txt"
+settle
+check "nothing was lost on the way" "data > $tmp/after2.txt; cmp $tmp/before.txt $tmp/after2.txt"
+check "an image that does not exist is refused and the container left alone" "! swap missing && [[ \"\$(release)\" == r2 ]]"
+r=$(api rollback a) || true
+print -- "rollback in the new container: $r"
+check "the deploy service works in the new container" "[[ '$r' == healthy* ]]"
+converge > $tmp/run5.txt 2>&1 && rc=0 || rc=$?
+check "a second run in the new container changes nothing" "[[ $rc == 0 ]] && grep -q 'converge: 0 change' $tmp/run5.txt"
 
 print -- ${${fail:#0}:+"SOME CHECKS FAILED"}
 exit $fail
