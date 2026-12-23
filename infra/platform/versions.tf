@@ -8,12 +8,8 @@ terraform {
     }
   }
 
-  # Partial configuration: the real values come from a gitignored backend.hcl (see backend.hcl.example).
-  # The first apply has no state account yet: run it with `terraform init -backend=false` semantics (local state), then
-  # `terraform init -migrate-state -backend-config=backend.hcl` once the storage account exists.
-  backend "azurerm" {
-    use_azuread_auth = true
-  }
+  # State is a local file outside the working tree; the gitignored backend.hcl gives its path (see backend.hcl.example).
+  backend "local" {}
 }
 
 provider "azurerm" {
