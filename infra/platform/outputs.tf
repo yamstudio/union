@@ -1,9 +1,3 @@
-# Published for the identity layer's tfvars and for converge (images_url, edge_url). They name real resources, so they stay in the
-# owner's tfvars and GitHub environment secrets and never in a tracked file.
-output "host_principal_id" {
-  description = "Object id of the VM's managed identity."
-  value       = azurerm_linux_virtual_machine.main.identity[0].principal_id
-}
 
 output "images_container_id" {
   description = "Resource manager id of the images container (for the identity layer's host grant and each app's path-conditioned grant)."
@@ -33,16 +27,6 @@ output "images_url" {
 output "edge_url" {
   description = "https URL of the edge material container (converge: UNION_EDGE_BLOB_URL)."
   value       = "${trimsuffix(azurerm_storage_account.main.primary_blob_endpoint, "/")}/${azurerm_storage_container.edge.name}"
-}
-
-output "public_ip_address" {
-  description = "The static address the CDN's wildcard record points at."
-  value       = azurerm_public_ip.main.ip_address
-}
-
-output "vm_id" {
-  description = "Resource id of the VM (scope for a run-command role, D2)."
-  value       = azurerm_linux_virtual_machine.main.id
 }
 
 output "image_writer_role_name" {

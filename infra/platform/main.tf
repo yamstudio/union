@@ -5,135 +5,7 @@ resource "azurerm_resource_group" "main" {
 
 # ---- network -----------------------------------------------------------------------------------------------------------------
 
-resource "azurerm_virtual_network" "main" {
-  name                = "${var.name}vnet"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-  address_space       = ["10.20.0.0/24"]
-}
-
-resource "azurerm_subnet" "main" {
-  name                 = "host"
-  resource_group_name  = azurerm_resource_group.main.name
-  virtual_network_name = azurerm_virtual_network.main.name
-  address_prefixes     = ["10.20.0.0/27"]
-}
-
-# Only the CDN's ranges reach 443, and nothing else is allowed in (no SSH). mTLS at the edge is the strong layer (D15).
-resource "azurerm_network_security_group" "main" {
-  name                = "${var.name}nsg"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-
-  security_rule {
-    name                       = "allow-cdn-https"
-    priority                   = 100
-    direction                  = "Inbound"
-    access                     = "Allow"
-    protocol                   = "Tcp"
-    source_port_range          = "*"
-    destination_port_range     = "443"
-    source_address_prefixes    = var.cdn_ipv4_ranges
-    destination_address_prefix = "*"
-  }
-
-  security_rule {
-    name                       = "deny-all-inbound"
-    priority                   = 4000
-    direction                  = "Inbound"
-    access                     = "Deny"
-    protocol                   = "*"
-    source_port_range          = "*"
-    destination_port_range     = "*"
-    source_address_prefix      = "*"
-    destination_address_prefix = "*"
-  }
-}
-
-resource "azurerm_subnet_network_security_group_association" "main" {
-  subnet_id                 = azurerm_subnet.main.id
-  network_security_group_id = azurerm_network_security_group.main.id
-}
-
-resource "azurerm_public_ip" "main" {
-  name                = "${var.name}ip"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-  allocation_method   = "Static"
-  sku                 = "Standard"
-}
-
-resource "azurerm_network_interface" "main" {
-  name                = "${var.name}nic"
-  location            = azurerm_resource_group.main.location
-  resource_group_name = azurerm_resource_group.main.name
-
-  ip_configuration {
-    name                          = "primary"
-    subnet_id                     = azurerm_subnet.main.id
-    private_ip_address_allocation = "Dynamic"
-    public_ip_address_id          = azurerm_public_ip.main.id
-  }
-}
-
 # ---- the host ----------------------------------------------------------------------------------------------------------------
-
-resource "azurerm_linux_virtual_machine" "main" {
-  name                            = "${var.name}host"
-  location                        = azurerm_resource_group.main.location
-  resource_group_name             = azurerm_resource_group.main.name
-  size                            = var.vm_size
-  admin_username                  = var.admin_username
-  disable_password_authentication = true
-  network_interface_ids           = [azurerm_network_interface.main.id]
-
-  admin_ssh_key {
-    username   = var.admin_username
-    public_key = var.admin_public_key
-  }
-
-  # The host's identity: read on the images container and the edge material (granted by the identity layer), nothing else.
-  identity {
-    type = "SystemAssigned"
-  }
-
-  os_disk {
-    caching              = "ReadWrite"
-    storage_account_type = "StandardSSD_LRS"
-    disk_size_gb         = var.os_disk_gb
-  }
-
-  source_image_reference {
-    publisher = var.image.publisher
-    offer     = var.image.offer
-    sku       = var.image.sku
-    version   = var.image.version
-  }
-
-  # Managed boot diagnostics give the serial console, the break-glass path (no inbound SSH).
-  boot_diagnostics {}
-}
-
-# The data disk holds everything that must survive a rebuild of the VM.
-resource "azurerm_managed_disk" "data" {
-  name                 = "${var.name}data"
-  location             = azurerm_resource_group.main.location
-  resource_group_name  = azurerm_resource_group.main.name
-  storage_account_type = "StandardSSD_LRS"
-  create_option        = "Empty"
-  disk_size_gb         = var.data_disk_gb
-
-  lifecycle {
-    prevent_destroy = true
-  }
-}
-
-resource "azurerm_virtual_machine_data_disk_attachment" "data" {
-  managed_disk_id    = azurerm_managed_disk.data.id
-  virtual_machine_id = azurerm_linux_virtual_machine.main.id
-  lun                = 0
-  caching            = "None"
-}
 
 # ---- storage -----------------------------------------------------------------------------------------------------------------
 
@@ -323,13 +195,6 @@ resource "azurerm_storage_management_policy" "images" {
 # ---- delete locks ------------------------------------------------------------------------------------------------------------
 # Deleting any of these is a deliberate owner step: remove the lock first.
 
-resource "azurerm_management_lock" "data_disk" {
-  name       = "no-delete"
-  scope      = azurerm_managed_disk.data.id
-  lock_level = "CanNotDelete"
-  notes      = "Holds Postgres and every app's data."
-}
-
 resource "azurerm_management_lock" "storage" {
   name       = "no-delete"
   scope      = azurerm_storage_account.main.id
@@ -337,9 +202,3 @@ resource "azurerm_management_lock" "storage" {
   notes      = "Holds the Terraform state, the images and the edge material."
 }
 
-resource "azurerm_management_lock" "vm" {
-  name       = "no-delete"
-  scope      = azurerm_linux_virtual_machine.main.id
-  lock_level = "CanNotDelete"
-  notes      = "The host."
-}
