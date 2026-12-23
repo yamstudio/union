@@ -36,7 +36,12 @@ healthy() { # converge succeeded and the platform's health answers through the e
 
 podman image exists "$new" || { echo "no such image: $new" >&2; exit 2; }
 prev=$(podman inspect --type container -f '{{.Image}}' "$name" 2>/dev/null) || prev=
-if start "$new" && healthy; then echo "running $new"; exit 0; fi
+if start "$new" && healthy; then
+  echo "running $new"
+  # Healthy without settings means only the generic health answer: say so rather than look deployed.
+  podman exec "$name" test -s /etc/union/host.env || echo "warning: no /etc/union/host.env, so the deploy service and the tunnel are off" >&2
+  exit 0
+fi
 echo "not healthy: $new" >&2
 [[ -n $prev ]] || exit 1
 if start "$prev" && healthy; then echo "rolled back to the previous image" >&2; else echo "ROLLBACK FAILED: the previous image runs but is not healthy" >&2; fi
