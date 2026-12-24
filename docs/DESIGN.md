@@ -136,7 +136,7 @@ At every start the helper walks the label table and, per label, restores what a 
 
 | Layer | Manages |
 |---|---|
-| `infra/platform/` | The storage account (Entra-only, no keys, versioned, delete lock) with the images, backups and state containers and their lifecycle rules; the custom write-only role apps use; optionally the small public account for the signer's public key |
+| `infra/platform/` | The storage account (Entra-only, no keys, versioned, delete lock) with the images and backups containers and their lifecycle rules; the custom write-only role apps use; optionally the small public account for the signer's public key |
 | `infra/identity/` | union's API registration with the `deploy` role; the host's app registration, holding its certificate; the host's grants on the two containers |
 
 Both are applied by the owner from a laptop, never by CI, so nothing that deploys can change who may. There is no app layer: apps write their own grants (APP-CONTRACT section 6a). The registry of who may deploy is Entra's role assignments.

@@ -160,6 +160,6 @@ Optional: for an app that sets `union.azure=true` and uses Azure services as its
 
 ## 13. Your own access to storage
 
-Your login has data rights only on the state containers. For anything else, grant yourself the role you need on that one container and remove it afterwards. A new assignment takes minutes to work.
+Your login has no standing data rights on the storage account. To read or write a blob, grant yourself the role you need on that one container and remove it afterwards. A new assignment takes minutes to work.
 
 The storage account's delete lock covers the role assignments beneath it, so Azure refuses the removal. Destroy only the lock (`terraform apply -destroy -target=azurerm_management_lock.storage` in the platform layer; for the issuer account, `-target='azurerm_management_lock.issuer[0]'`), delete the assignment, and apply the platform layer again (plan: one to add). Check that the lock is back.

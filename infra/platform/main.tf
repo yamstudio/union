@@ -117,33 +117,6 @@ resource "azurerm_storage_container" "backups" {
   container_access_type = "private"
 }
 
-resource "azurerm_storage_container" "state_identity" {
-  name                  = "tfstate-identity"
-  storage_account_id    = azurerm_storage_account.main.id
-  container_access_type = "private"
-}
-
-resource "azurerm_storage_container" "state_platform" {
-  name                  = "tfstate-platform"
-  storage_account_id    = azurerm_storage_account.main.id
-  container_access_type = "private"
-}
-
-# The owner's own login reads and writes the Terraform state: a data-plane right that subscription ownership does not include. It is
-# limited to the two state containers, so the owner's login has no standing access to the images or the backups.
-data "azurerm_client_config" "current" {}
-
-resource "azurerm_role_assignment" "operator_state" {
-  for_each = {
-    platform = azurerm_storage_container.state_platform.id
-    identity = azurerm_storage_container.state_identity.id
-  }
-
-  scope                = each.value
-  role_definition_name = "Storage Blob Data Contributor"
-  principal_id         = data.azurerm_client_config.current.object_id
-}
-
 # Old image archives expire. The host keeps images in its own stores, but one that lost them fetches the current and previous archive of
 # each app from here again, so the retention must exceed the longest gap between deployments of any app (DESIGN.md, R18).
 resource "azurerm_storage_management_policy" "images" {
@@ -194,5 +167,5 @@ resource "azurerm_management_lock" "storage" {
   name       = "no-delete"
   scope      = azurerm_storage_account.main.id
   lock_level = "CanNotDelete"
-  notes      = "Holds the Terraform state, the images and the edge material." # changing the note replaces the lock
+  notes      = "Holds the images, the backups and the edge material." # changing the note replaces the lock
 }
